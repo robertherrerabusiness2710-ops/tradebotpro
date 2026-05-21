@@ -472,7 +472,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                             s.completedTrades++;
                                             checkCycleCompletion(uid, session);
                                         } catch(e) {
-                                            ts.result = 'PROCESANDO...';
+                                            ts.result = 'DESCONOCIDO ⚠️';
                                             ts.color = 'text-yellow-400 font-black';
                                             io.to(uid).emit('live_trade_result', ts);
                                             s.completedTrades++;
