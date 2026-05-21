@@ -581,6 +581,13 @@ updateGlobalPrices();
 io.on('connection', (socket) => {
     console.log('🔌 Cliente Conectado:', socket.id);
 
+    socket.on('request_memory_dump', () => {
+        socket.emit('memory_dump', {
+            timeMemory: timeMemory,
+            assetMemory: Array.from(assetMemory.entries())
+        });
+    });
+
     socket.on('auth_link', (uid) => {
         socket.join(uid);
         socket.uid = uid;
