@@ -185,8 +185,8 @@ const App = () => {
           const l = data.l ?? 0;
           const total = data.trades ?? 0;
           const netProfit = (w * currentConfig.amount * 0.85) - (l * currentConfig.amount);
+          
           setTestResults(prev => ({ 
-            // Preserve fields from previous complete result (like accountUsed, amountUsed)
             ...(prev || {}),
             wins: w, 
             losses: l, 
@@ -196,9 +196,56 @@ const App = () => {
             profit: netProfit >= 0 ? `+ $${netProfit.toFixed(2)}` : `- $${Math.abs(netProfit).toFixed(2)}`,
             isPositive: netProfit >= 0,
             amountUsed: currentConfig.amount,
-            accountUsed: currentConfig.account.toUpperCase(),
+            accountUsed: currentConfig.account?.toUpperCase() || 'DEMO ACCOUNT',
             report: data.report || [] 
           }));
+
+          // SINCRONIZACIÓN EN TIEMPO REAL DE LA BITÁCORA PARA CICLOS LARGOS
+          if (data.id && data.report && data.report.length > 0) {
+            const today = new Date().toLocaleDateString();
+            const cycleEntry = {
+              id: data.id,
+              startTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              account: currentConfig.account?.toUpperCase() || 'DEMO ACCOUNT',
+              amount: currentConfig.amount,
+              wins: w,
+              losses: l,
+              profit: netProfit,
+              trades: data.report.map(t => ({
+                asset: t.asset,
+                side: t.side,
+                result: t.result || 'PROCESANDO...',
+                rsi: t.rsi,
+                cci: t.cci,
+                time: t.time
+              }))
+            };
+
+            setDailyLogs(prev => {
+              const dayData = prev[today] || { cycles: [], totalWins: 0, totalLosses: 0, totalProfit: 0 };
+              const existingCycles = dayData.cycles || [];
+              const existsIdx = existingCycles.findIndex(c => c.id === cycleEntry.id);
+              let newCycles = [...existingCycles];
+              
+              if (existsIdx >= 0) {
+                cycleEntry.startTime = newCycles[existsIdx].startTime; // Preservar hora de inicio
+                newCycles[existsIdx] = cycleEntry;
+              } else {
+                newCycles.unshift(cycleEntry);
+              }
+              
+              const totalWins = newCycles.reduce((s,c) => s+(c.wins||0), 0);
+              const totalLosses = newCycles.reduce((s,c) => s+(c.losses||0), 0);
+              const totalProfit = newCycles.reduce((s,c) => s+(c.profit||0), 0);
+              const updated = { ...prev, [today]: { cycles: newCycles, totalWins, totalLosses, totalProfit } };
+              
+              localStorage.setItem('daily_logs', JSON.stringify(updated));
+              if (auth.currentUser) {
+                setDoc(doc(db, 'user_data', auth.currentUser.uid), { dailyLogs: updated }, { merge: true });
+              }
+              return updated;
+            });
+          }
         }
       });
 
