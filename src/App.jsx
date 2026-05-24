@@ -292,7 +292,7 @@ const App = () => {
 
       socketRef.current.on('memory_dump', async (data) => {
         const hasTime = data.timeMemory && Object.keys(data.timeMemory).length > 0;
-        const hasAsset = data.assetMemory && data.assetMemory.length > 0;
+        const hasAsset = data.assetMemory && data.assetMemory.some(([_, a]) => (a.wins || 0) > 0 || (a.losses || 0) > 0);
         
         if (hasTime) {
           setHorarioMemory(data.timeMemory);
@@ -1349,6 +1349,7 @@ const App = () => {
                 const winRate = total > 0 ? Math.round(((data.wins || 0) / total) * 100) : 0;
                 return { name, ...data, total, winRate };
               })
+              .filter(a => a.total > 0)
               .sort((a, b) => b.total - a.total);
 
             const totalOps = assets.reduce((s, a) => s + a.total, 0);

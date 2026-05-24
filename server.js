@@ -245,7 +245,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
             // Porque las operaciones colocadas todavía se están resolviendo en segundo plano.
             session.isLooping = false;
             s.phase = `⏳ Esperando cierre de las últimas operaciones...`;
-            io.to(uid).emit('live_bot_update', { phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+            io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
             return;
         }
 
@@ -264,7 +264,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                 ACTIVOS = session.focusAssets;
                 isFocused = true;
                 s.phase = `🎯 Modo Cazador: Enfocado en ${ACTIVOS.length} activos... (Caduca en ${46 - session.hunterLoops})`;
-                io.to(uid).emit('live_bot_update', { phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
             }
         } else {
             session.hunterLoops = 0; // Reiniciar contador si no hay foco
@@ -302,7 +302,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
             const batch = ACTIVOS.slice(i, i + BATCH_SIZE);
             if (!isFocused) {
                 s.phase = `🔍 Analizando Lote [${i+1} a ${Math.min(i+BATCH_SIZE, ACTIVOS.length)} de ${ACTIVOS.length}]...`;
-                io.to(uid).emit('live_bot_update', { phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
             }
 
             await Promise.all(batch.map(async (id, index) => {
@@ -381,6 +381,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                         
                         // Emitir de inmediato para que aparezca en el Dashboard / Strategies en menos de 10ms
                         io.to(uid).emit('live_bot_update', { 
+                            id: s.id,
                             phase: `🎯 Señal detectada: ${name}`, 
                             trades: s.trades, 
                             w: s.w, 
@@ -399,12 +400,12 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                     s.trades--; 
                                     const indexRep = s.report.indexOf(ts);
                                     if (indexRep !== -1) s.report.splice(indexRep, 1);
-                                    io.to(uid).emit('live_bot_update', { phase: `Apagado. Cancelada: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                    io.to(uid).emit('live_bot_update', { id: s.id, phase: `Apagado. Cancelada: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
                                     return; 
                                 }
 
                                 ts.result = `ENVIANDO A BROKER... 🎯`;
-                                io.to(uid).emit('live_bot_update', { phase: `🎯 Enviando orden: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                io.to(uid).emit('live_bot_update', { id: s.id, phase: `🎯 Enviando orden: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
 
                                 let entryPrice = currP;
                                 try {
@@ -422,7 +423,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                 
                                 ts.result = `PROCESANDO... 📈`;
                                 ts.color = 'text-yellow-400 font-black animate-pulse';
-                                io.to(uid).emit('live_bot_update', { phase: `📈 Operación en curso: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                io.to(uid).emit('live_bot_update', { id: s.id, phase: `📈 Operación en curso: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
 
                                 // SINCRONIZAR BALANCE EN SEGUNDO PLANO (NO BLOQUEANTE)
                                 try {
@@ -469,6 +470,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
 
                                             io.to(uid).emit('live_trade_result', ts);
                                             io.to(uid).emit('live_bot_update', { 
+                                                id: s.id,
                                                 phase: win ? `Resultado: ${ts.result} (F)` : `🧠 Bot aprendió de ${name} (F)`, 
                                                 trades: s.trades, 
                                                 w: s.w, 
@@ -515,7 +517,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                 s.trades--;
                                 const idxRep = s.report.indexOf(ts);
                                 if (idxRep !== -1) s.report.splice(idxRep, 1);
-                                io.to(uid).emit('live_bot_update', { phase: `⚠️ ${name} no disponible, buscando otro activo...`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                io.to(uid).emit('live_bot_update', { id: s.id, phase: `⚠️ ${name} no disponible, buscando otro activo...`, trades: s.trades, w: s.w, l: s.l, report: s.report });
                                 
                                 // CRÍTICO: Si el loop ya se detuvo pero aún faltan ciclos, reiniciarlo
                                 if (!session.isLooping && session.botActivo && s.trades < s.cycles) {
@@ -542,7 +544,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                 ? `⚡ Modo Cazador activado: Recargando en 2s...` 
                 : `⏳ Recargando escáner global en 6s...`;
                 
-            io.to(uid).emit('live_bot_update', { phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+            io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
             session.botTimeout = setTimeout(loop, session.focusAssets.length > 0 ? 2000 : 6000);
         } else { session.isLooping = false; }
     };
@@ -568,6 +570,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                         punishAsset(trade.name, trade.dir);
                         io.to(uid).emit('live_trade_result', trade.ts);
                         io.to(uid).emit('live_bot_update', { 
+                            id: s.id,
                             phase: `⚠️ Watchdog: Operación zombie de ${trade.name} resuelta`, 
                             trades: s.trades, w: s.w, l: s.l, report: s.report 
                         });
@@ -592,6 +595,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                             s.completedTrades++;
                             io.to(uid).emit('live_trade_result', t);
                             io.to(uid).emit('live_bot_update', { 
+                                id: s.id,
                                 phase: `⚠️ Watchdog: Resolviendo operación huérfana`, 
                                 trades: s.trades, w: s.w, l: s.l, report: s.report 
                             });
@@ -832,6 +836,7 @@ io.on('connection', (socket) => {
                                         
                                         io.to(uid).emit('live_trade_result', trade.ts);
                                         io.to(uid).emit('live_bot_update', { 
+                                            id: s.id,
                                             phase: isWin ? `Resultado: ${trade.ts.result}` : `🧠 Bot aprendió de ${trade.name}`, 
                                             trades: s.trades, 
                                             w: s.w, 
