@@ -600,6 +600,15 @@ io.on('connection', (socket) => {
         });
     });
 
+    socket.on('restore_memory', (data) => {
+        if (data.timeMemory) Object.assign(timeMemory, data.timeMemory);
+        if (data.assetMemory) {
+            data.assetMemory.forEach(([k, v]) => assetMemory.set(k, v));
+        }
+        saveMemory();
+        console.log('🧠 Memoria restaurada desde Firebase Cliente');
+    });
+
     socket.on('auth_link', (uid) => {
         socket.join(uid);
         socket.uid = uid;
