@@ -423,13 +423,19 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                 ts.color = 'text-yellow-400 font-black animate-pulse';
                                 io.to(uid).emit('live_bot_update', { phase: `📈 Operación en curso: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
 
-                                // SINCRONIZAR BALANCE INMEDIATAMENTE TRAS COLOCAR LA ORDEN
+                                // SINCRONIZAR BALANCE EN SEGUNDO PLANO (NO BLOQUEANTE)
                                 try {
-                                    const profNow = await api.getProfile();
-                                    let uD = profNow.balances?.find(b => b.type === 4)?.amount || 0;
-                                    let uR = profNow.balances?.find(b => b.type === 1)?.amount || 0;
-                                    if (session.balances) { session.balances.demo = uD; session.balances.real = uR; }
-                                    io.to(uid).emit('balance_sync', { demo: Number(uD).toFixed(2), real: Number(uR).toFixed(2) });
+                                    Promise.race([
+                                        api.getProfile(),
+                                        new Promise((_, r) => setTimeout(() => r(null), 3000))
+                                    ]).then(profNow => {
+                                        if (profNow && profNow.balances) {
+                                            let uD = profNow.balances.find(b => b.type === 4)?.amount || 0;
+                                            let uR = profNow.balances.find(b => b.type === 1)?.amount || 0;
+                                            if (session.balances) { session.balances.demo = uD; session.balances.real = uR; }
+                                            io.to(uid).emit('balance_sync', { demo: Number(uD).toFixed(2), real: Number(uR).toFixed(2) });
+                                        }
+                                    }).catch(()=>{});
                                 } catch(e) {}
 
                                 const optionId = order.id || order.option_id || order.active_id || `temp-${Date.now()}`;
@@ -482,11 +488,17 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                         
                                         // Sincronizar balance
                                         try {
-                                            const prof = await api.getProfile();
-                                            let uD = prof.balances?.find(b => b.type === 4)?.amount || 0;
-                                            let uR = prof.balances?.find(b => b.type === 1)?.amount || 0;
-                                            if (session.balances) { session.balances.demo = uD; session.balances.real = uR; }
-                                            io.to(uid).emit('balance_sync', { demo: Number(uD).toFixed(2), real: Number(uR).toFixed(2) });
+                                            Promise.race([
+                                                api.getProfile(),
+                                                new Promise((_, r) => setTimeout(() => r(null), 3000))
+                                            ]).then(prof => {
+                                                if(prof && prof.balances) {
+                                                    let uD = prof.balances.find(b => b.type === 4)?.amount || 0;
+                                                    let uR = prof.balances.find(b => b.type === 1)?.amount || 0;
+                                                    if (session.balances) { session.balances.demo = uD; session.balances.real = uR; }
+                                                    io.to(uid).emit('balance_sync', { demo: Number(uD).toFixed(2), real: Number(uR).toFixed(2) });
+                                                }
+                                            }).catch(()=>{});
                                         } catch(e){}
                                     }
                                 }, 70000);
@@ -746,11 +758,17 @@ io.on('connection', (socket) => {
                                     
                                     // Sincronizar balance inmediatamente después de liquidación
                                     try {
-                                        const prof = await api.getProfile();
-                                        let uD = prof.balances?.find(b => b.type === 4)?.amount || 0;
-                                        let uR = prof.balances?.find(b => b.type === 1)?.amount || 0;
-                                        if (session.balances) { session.balances.demo = uD; session.balances.real = uR; }
-                                        io.to(uid).emit('balance_sync', { demo: Number(uD).toFixed(2), real: Number(uR).toFixed(2) });
+                                        Promise.race([
+                                            api.getProfile(),
+                                            new Promise((_, r) => setTimeout(() => r(null), 3000))
+                                        ]).then(prof => {
+                                            if(prof && prof.balances) {
+                                                let uD = prof.balances.find(b => b.type === 4)?.amount || 0;
+                                                let uR = prof.balances.find(b => b.type === 1)?.amount || 0;
+                                                if (session.balances) { session.balances.demo = uD; session.balances.real = uR; }
+                                                io.to(uid).emit('balance_sync', { demo: Number(uD).toFixed(2), real: Number(uR).toFixed(2) });
+                                            }
+                                        }).catch(()=>{});
                                     } catch(e){}
                                 }
                             }
