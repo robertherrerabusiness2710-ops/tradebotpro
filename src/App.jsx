@@ -494,6 +494,12 @@ const App = () => {
         setIsTesting(false);
     }
   };
+
+  const stopBot = () => {
+    if (socketRef.current) {
+      socketRef.current.emit('stop_live_bot');
+    }
+  };
   
 
   // NOTE: Los eventos live_bot_update y live_bot_finished ya están registrados
@@ -953,16 +959,15 @@ const App = () => {
                       </div>
 
                       <button 
-                        onClick={runBacktest}
-                        disabled={isTesting}
+                        onClick={isTesting ? stopBot : runBacktest}
                         className={`w-full py-5 rounded-2xl font-black text-lg transition-all flex items-center justify-center gap-3 uppercase tracking-wider ${
                           isTesting 
-                          ? 'bg-blue-900/50 text-blue-300 cursor-not-allowed shadow-none' 
+                          ? 'bg-gradient-to-r from-red-700 to-red-500 hover:from-red-600 hover:to-red-400 text-white shadow-[0_0_20px_rgba(255,0,0,0.3)] hover:scale-[1.02]' 
                           : 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-[0_0_20px_rgba(0,100,255,0.4)] hover:scale-[1.02]'
                         }`}
                       >
-                        {isTesting ? <RefreshCw className="w-6 h-6 animate-spin" /> : <Play className="w-6 h-6" />}
-                        {isTesting ? 'EJECUTANDO ANÁLISIS...' : 'INICIAR CAZA DE MERCADOS'}
+                        {isTesting ? <AlertCircle className="w-6 h-6" /> : <Play className="w-6 h-6" />}
+                        {isTesting ? '🛑 DETENER CICLO' : 'INICIAR CAZA DE MERCADOS'}
                       </button>
                     </div>
                   </div>

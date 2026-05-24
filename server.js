@@ -192,8 +192,6 @@ const checkCycleCompletion = (uid, session) => {
     const s = session.botState;
     if (!s) return;
     
-    // El ciclo termina cuando se han completado y evaluado todas las operaciones colocadas,
-    // y además la cantidad de operaciones intentadas alcanzó (o superó) el límite programado.
     const allTradesFinished = s.report.every(t => 
         t.result !== 'PROCESANDO...' && 
         t.result !== 'PROCESANDO VELA... ⏳' &&
@@ -205,6 +203,8 @@ const checkCycleCompletion = (uid, session) => {
     if (s.trades >= s.cycles && allTradesFinished) {
         if (!s.finishedFlag) {
             s.finishedFlag = true;
+            // Apagar watchdog al completar el ciclo
+            if (session.watchdog) { clearInterval(session.watchdog); session.watchdog = null; }
             s.phase = `✅ ¡Ciclo completado con éxito! Efectividad: ${s.trades > 0 ? ((s.w / s.trades) * 100).toFixed(0) : 0}%`;
             io.to(uid).emit('live_bot_finished', { phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
         }
@@ -505,7 +505,8 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
 
                                 if (session.activeTrades) {
                                     session.activeTrades.set(optionIdStr, {
-                                        ts, dir, name, id, entryPrice, resolved: false, timeout: fallbackTimeout
+                                        ts, dir, name, id, entryPrice, resolved: false, timeout: fallbackTimeout,
+                                        addedAt: Date.now()
                                     });
                                 }
 
@@ -544,6 +545,65 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
             session.botTimeout = setTimeout(loop, session.focusAssets.length > 0 ? 2000 : 6000);
         } else { session.isLooping = false; }
     };
+    // WATCHDOG: Vigilante que resuelve operaciones zombie cada 30 segundos
+    if (!session.watchdog) {
+        session.watchdog = setInterval(() => {
+            if (!session.botState || !session.botActivo) return;
+            const s = session.botState;
+            const now = Date.now();
+            const ZOMBIE_THRESHOLD = 85000; // 85 segundos = más que el fallback de 70s
+            let zombiesFound = false;
+
+            // 1) Revisar activeTrades por entradas viejas no resueltas
+            if (session.activeTrades) {
+                session.activeTrades.forEach((trade, tradeId) => {
+                    if (!trade.resolved && trade.addedAt && (now - trade.addedAt) > ZOMBIE_THRESHOLD) {
+                        console.log(`[WATCHDOG] Zombie detectado: ${trade.name} (${tradeId}), forzando resolución.`);
+                        trade.resolved = true;
+                        if (trade.timeout) clearTimeout(trade.timeout);
+                        trade.ts.result = 'DESCONOCIDO ⚠️';
+                        trade.ts.color = 'text-gray-400 font-black';
+                        s.l++;
+                        punishAsset(trade.name, trade.dir);
+                        io.to(uid).emit('live_trade_result', trade.ts);
+                        io.to(uid).emit('live_bot_update', { 
+                            phase: `⚠️ Watchdog: Operación zombie de ${trade.name} resuelta`, 
+                            trades: s.trades, w: s.w, l: s.l, report: s.report 
+                        });
+                        s.completedTrades++;
+                        session.activeTrades.delete(tradeId);
+                        zombiesFound = true;
+                    }
+                });
+            }
+
+            // 2) Revisar s.report por entradas en PROCESANDO sin entrada en activeTrades
+            if (s.report) {
+                const STUCK_STATES = ['PROCESANDO VELA... ⏳', 'PROCESANDO... 📈', 'ENVIANDO A BROKER... 🎯', 'EN CURSO 📈', 'PROCESANDO...'];
+                s.report.forEach(t => {
+                    if (STUCK_STATES.includes(t.result) && t.id && (now - t.id) > ZOMBIE_THRESHOLD) {
+                        const alreadyTracked = session.activeTrades && Array.from(session.activeTrades.values()).some(at => at.ts === t);
+                        if (!alreadyTracked) {
+                            console.log(`[WATCHDOG] Huerfano en report: ${t.asset}, forzando resolución.`);
+                            t.result = 'DESCONOCIDO ⚠️';
+                            t.color = 'text-gray-400 font-black';
+                            s.l++;
+                            s.completedTrades++;
+                            io.to(uid).emit('live_trade_result', t);
+                            io.to(uid).emit('live_bot_update', { 
+                                phase: `⚠️ Watchdog: Resolviendo operación huérfana`, 
+                                trades: s.trades, w: s.w, l: s.l, report: s.report 
+                            });
+                            zombiesFound = true;
+                        }
+                    }
+                });
+            }
+
+            if (zombiesFound) checkCycleCompletion(uid, session);
+        }, 30000);
+    }
+
     loop();
 }
 
@@ -896,6 +956,31 @@ io.on('connection', (socket) => {
         };
         session.botActivo = true; session.scannedAssets = []; session.isLooping = false;
         iniciarMotorBot(socket.uid, session, balanceId, Number(amount));
+    });
+
+    socket.on('stop_live_bot', () => {
+        const uid = socket.uid;
+        const session = userSessions.get(uid);
+        if (!session) return;
+        session.botActivo = false;
+        session.isLooping = false;
+        if (session.botTimeout) clearTimeout(session.botTimeout);
+        // Apagar watchdog al detener manualmente
+        if (session.watchdog) { clearInterval(session.watchdog); session.watchdog = null; }
+        const s = session.botState;
+        if (s) {
+            s.phase = '🛑 Ciclo detenido manualmente por el usuario.';
+            s.active = false;
+            io.to(uid).emit('live_bot_finished', { 
+                phase: s.phase, 
+                trades: s.trades, 
+                w: s.w, 
+                l: s.l, 
+                report: s.report,
+                manuallyStopped: true
+            });
+        }
+        console.log(`[BOT] Ciclo detenido manualmente por usuario ${uid}`);
     });
 });
 
