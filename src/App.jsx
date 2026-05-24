@@ -104,9 +104,28 @@ const App = () => {
         setSocketStatus('online');
         addLog("📶 Enlace Activo: " + gatewayUrl);
         socketRef.current.emit('auth_link', user.uid);
+
+        // Restaurar memoria desde Firebase al conectar
+        import('firebase/firestore').then(({doc, getDoc}) => {
+            getDoc(doc(db, 'user_data', user.uid)).then(docSnap => {
+                if (docSnap.exists() && docSnap.data().botMemory) {
+                    socketRef.current.emit('restore_memory', docSnap.data().botMemory);
+                }
+            }).catch(()=>{});
+        });
       });
 
-      socketRef.current.on('disconnect', () => setSocketStatus('offline'));
+      // Backup de memoria cada 60 segundos
+      const memInterval = setInterval(() => {
+          if (socketRef.current && socketRef.current.connected) {
+              socketRef.current.emit('request_memory_dump');
+          }
+      }, 60000);
+
+      socketRef.current.on('disconnect', () => {
+          setSocketStatus('offline');
+          clearInterval(memInterval);
+      });
       
       socketRef.current.on('balance_sync', (data) => {
         setBalances(data);
@@ -266,6 +285,14 @@ const App = () => {
             profit: (data.w * data.amount * 0.85) - (data.l * data.amount),
             report: data.report || []
           });
+        }
+      });
+
+      socketRef.current.on('memory_dump', async (data) => {
+        if (auth.currentUser) {
+          try {
+            await setDoc(doc(db, 'user_data', auth.currentUser.uid), { botMemory: data }, { merge: true });
+          } catch(e) {}
         }
       });
 
