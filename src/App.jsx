@@ -291,15 +291,19 @@ const App = () => {
       });
 
       socketRef.current.on('memory_dump', async (data) => {
-        if (data.timeMemory) {
+        const hasTime = data.timeMemory && Object.keys(data.timeMemory).length > 0;
+        const hasAsset = data.assetMemory && data.assetMemory.length > 0;
+        
+        if (hasTime) {
           setHorarioMemory(data.timeMemory);
           localStorage.setItem('horario_memory', JSON.stringify(data.timeMemory));
         }
-        if (data.assetMemory) {
+        if (hasAsset) {
           setAssetBrainMemory(data.assetMemory);
           localStorage.setItem('asset_brain_memory', JSON.stringify(data.assetMemory));
         }
-        if (auth.currentUser) {
+        
+        if (auth.currentUser && (hasTime || hasAsset)) {
           try {
             await setDoc(doc(db, 'user_data', auth.currentUser.uid), { botMemory: data }, { merge: true });
           } catch(e) {}

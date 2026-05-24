@@ -203,6 +203,7 @@ const checkCycleCompletion = (uid, session) => {
     if (s.trades >= s.cycles && allTradesFinished) {
         if (!s.finishedFlag) {
             s.finishedFlag = true;
+            session.botActivo = false; // CRÍTICO: Asegurar que el bot se marque como inactivo al terminar
             // Apagar watchdog al completar el ciclo
             if (session.watchdog) { clearInterval(session.watchdog); session.watchdog = null; }
             s.phase = `✅ ¡Ciclo completado con éxito! Efectividad: ${s.trades > 0 ? ((s.w / s.trades) * 100).toFixed(0) : 0}%`;
@@ -601,6 +602,24 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
             }
 
             if (zombiesFound) checkCycleCompletion(uid, session);
+            
+            // 3) Monitor de Salud del Motor Principal
+            const allClean = s.report ? s.report.every(t => !STUCK_STATES.includes(t.result)) : true;
+            if (allClean && !session.isLooping && s.trades < s.cycles) {
+                console.log(`[WATCHDOG] Motor atascado detectado (trades ${s.trades}/${s.cycles}). Reactivando Motor...`);
+                // Encontrar el balanceId activo de la sesión
+                const profile = session.profile;
+                const typeId = s.account === 'real' ? 1 : 4;
+                const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
+                const balanceId = balanceSelect ? balanceSelect.id : profile.balance_id;
+                iniciarMotorBot(uid, session, balanceId, s.amount);
+            }
+            
+            // 4) Forzar cierre si ya terminó pero se quedó trabado en UI
+            if (allClean && !session.isLooping && s.trades >= s.cycles && !s.finishedFlag) {
+                console.log(`[WATCHDOG] Forzando cierre de ciclo (UI congelada).`);
+                checkCycleCompletion(uid, session);
+            }
         }, 30000);
     }
 
