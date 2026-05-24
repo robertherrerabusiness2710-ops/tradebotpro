@@ -39,6 +39,7 @@ const App = () => {
   const [historyFilter, setHistoryFilter] = useState('all');
   const [cycleReport, setCycleReport] = useState(null);
   const [liveTrades, setLiveTrades] = useState(JSON.parse(localStorage.getItem('live_trades') || '[]'));
+  const [horarioMemory, setHorarioMemory] = useState(JSON.parse(localStorage.getItem('horario_memory') || '{}'));
   
   // NUEVO: Oportunidades Cercanas, Bitácora y Calendario
   const [nearMisses, setNearMisses] = useState(JSON.parse(localStorage.getItem('near_misses') || '[]'));
@@ -289,6 +290,10 @@ const App = () => {
       });
 
       socketRef.current.on('memory_dump', async (data) => {
+        if (data.timeMemory) {
+          setHorarioMemory(data.timeMemory);
+          localStorage.setItem('horario_memory', JSON.stringify(data.timeMemory));
+        }
         if (auth.currentUser) {
           try {
             await setDoc(doc(db, 'user_data', auth.currentUser.uid), { botMemory: data }, { merge: true });
@@ -534,6 +539,7 @@ const App = () => {
           {[
             { id: 'panel', icon: Database, label: 'DASHBOARD' },
             { id: 'estrategias', icon: Zap, label: 'STRATEGIES' },
+            { id: 'horarios', icon: Clock, label: 'HORARIOS' },
             { id: 'ajustes', icon: Settings, label: 'SETTINGS' },
           ].map((item) => (
             <button
@@ -1186,6 +1192,140 @@ const App = () => {
 
             </div>
           )}
+          {activeTab === 'horarios' && (() => {
+            // Procesar la memoria horaria para calcular estadísticas
+            const horasConDatos = Object.entries(horarioMemory)
+              .map(([hora, data]) => {
+                const total = (data.wins || 0) + (data.losses || 0);
+                const winRate = total > 0 ? Math.round(((data.wins || 0) / total) * 100) : 0;
+                return { hora, wins: data.wins || 0, losses: data.losses || 0, total, winRate };
+              })
+              .filter(h => h.total > 0)
+              .sort((a, b) => b.winRate - a.winRate);
+
+            const top3 = horasConDatos.slice(0, 3);
+            const maxTotal = Math.max(...horasConDatos.map(h => h.total), 1);
+
+            const refreshMemory = () => {
+              if (socketRef.current && socketRef.current.connected) {
+                socketRef.current.emit('request_memory_dump');
+              }
+            };
+
+            return (
+              <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in zoom-in duration-500">
+                <div className="flex items-end justify-between">
+                  <div>
+                    <h2 className="text-4xl font-black text-white italic tracking-tighter uppercase mb-2">Efectividad por Hora</h2>
+                    <p className="text-gray-500 font-medium">Análisis de rendimiento histórico por franja horaria (Hora de Caracas).</p>
+                  </div>
+                  <button
+                    onClick={refreshMemory}
+                    className="flex items-center gap-2 bg-blue-600/20 border border-blue-500/30 text-blue-400 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-blue-600/40 transition-all"
+                  >
+                    <RefreshCw className="w-4 h-4" /> Actualizar
+                  </button>
+                </div>
+
+                {horasConDatos.length === 0 ? (
+                  <div className="bg-[#0d121f] rounded-[40px] border border-white/5 p-16 text-center">
+                    <Clock className="w-16 h-16 text-blue-500/30 mx-auto mb-4" />
+                    <h3 className="text-2xl font-black text-white mb-2">Sin datos aún</h3>
+                    <p className="text-gray-500 text-sm max-w-sm mx-auto">El bot necesita completar operaciones para registrar efectividad horaria. Inicia un ciclo y regresa aquí.</p>
+                    <button
+                      onClick={refreshMemory}
+                      className="mt-6 bg-blue-600 text-white px-8 py-3 rounded-2xl font-black text-sm hover:bg-blue-500 transition-all"
+                    >
+                      Cargar datos del servidor
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* TOP 3 PODIO */}
+                    {top3.length > 0 && (
+                      <div className="grid grid-cols-3 gap-4">
+                        {top3.map((h, idx) => {
+                          const medals = ['🥇', '🥈', '🥉'];
+                          const colors = [
+                            'border-yellow-500/50 bg-yellow-500/10 shadow-[0_0_30px_rgba(234,179,8,0.15)]',
+                            'border-gray-400/50 bg-gray-400/10',
+                            'border-orange-600/50 bg-orange-600/10'
+                          ];
+                          const textColors = ['text-yellow-400', 'text-gray-300', 'text-orange-400'];
+                          return (
+                            <div key={h.hora} className={`rounded-[30px] border p-6 text-center ${colors[idx]}`}>
+                              <div className="text-3xl mb-2">{medals[idx]}</div>
+                              <div className={`text-3xl font-black italic ${textColors[idx]}`}>{h.hora}:00</div>
+                              <div className={`text-5xl font-black my-3 ${h.winRate >= 60 ? 'text-green-400' : h.winRate >= 50 ? 'text-yellow-400' : 'text-red-400'}`}>
+                                {h.winRate}%
+                              </div>
+                              <div className="text-[10px] font-black uppercase text-gray-500 tracking-widest">
+                                {h.total} operaciones · {h.wins}G / {h.losses}P
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* TABLA COMPLETA */}
+                    <div className="bg-[#0d121f] rounded-[40px] border border-white/5 p-8">
+                      <h3 className="text-sm font-black uppercase tracking-[0.3em] text-gray-500 mb-6">Ranking Completo de Horas</h3>
+                      <div className="space-y-3">
+                        {horasConDatos.map((h, idx) => (
+                          <div key={h.hora} className="flex items-center gap-4 group">
+                            <div className="w-8 text-[10px] font-black text-gray-600 text-right shrink-0">#{idx+1}</div>
+                            <div className="w-14 text-sm font-black text-white shrink-0">{h.hora}:00</div>
+                            <div className="flex-1 bg-white/5 rounded-full h-3 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-700 ${
+                                  h.winRate >= 65 ? 'bg-gradient-to-r from-green-600 to-green-400' :
+                                  h.winRate >= 50 ? 'bg-gradient-to-r from-yellow-600 to-yellow-400' :
+                                  'bg-gradient-to-r from-red-700 to-red-500'
+                                }`}
+                                style={{ width: `${h.winRate}%` }}
+                              />
+                            </div>
+                            <div className={`w-14 text-right font-black text-sm shrink-0 ${
+                              h.winRate >= 65 ? 'text-green-400' : h.winRate >= 50 ? 'text-yellow-400' : 'text-red-400'
+                            }`}>{h.winRate}%</div>
+                            <div className="w-28 text-right text-[10px] font-black text-gray-600 shrink-0">
+                              {h.total} ops · {h.wins}G/{h.losses}P
+                            </div>
+                            {/* Mini bar de volumen */}
+                            <div className="w-16 flex items-end justify-end gap-0.5 h-4 shrink-0">
+                              <div
+                                className="w-2 bg-blue-500/40 rounded-sm"
+                                style={{ height: `${Math.round((h.total / maxTotal) * 100)}%`, minHeight: 3 }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="mt-8 pt-6 border-t border-white/5 grid grid-cols-3 gap-4 text-center">
+                        <div>
+                          <div className="text-2xl font-black text-white">{horasConDatos.reduce((s,h)=>s+h.total,0)}</div>
+                          <div className="text-[9px] text-gray-600 uppercase font-black tracking-widest mt-1">Total Operaciones</div>
+                        </div>
+                        <div>
+                          <div className="text-2xl font-black text-green-400">{horasConDatos.reduce((s,h)=>s+h.wins,0)}</div>
+                          <div className="text-[9px] text-gray-600 uppercase font-black tracking-widest mt-1">Total Ganadas</div>
+                        </div>
+                        <div>
+                          <div className="text-2xl font-black text-white">
+                            {horasConDatos.reduce((s,h)=>s+h.total,0) > 0
+                              ? Math.round((horasConDatos.reduce((s,h)=>s+h.wins,0) / horasConDatos.reduce((s,h)=>s+h.total,0)) * 100)
+                              : 0}%
+                          </div>
+                          <div className="text-[9px] text-gray-600 uppercase font-black tracking-widest mt-1">Efectividad Global</div>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           {activeTab === 'ajustes' && (
             <div className="max-w-2xl mx-auto space-y-12 py-10">
