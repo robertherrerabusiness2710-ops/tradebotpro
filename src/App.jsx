@@ -40,6 +40,7 @@ const App = () => {
   const [cycleReport, setCycleReport] = useState(null);
   const [liveTrades, setLiveTrades] = useState(JSON.parse(localStorage.getItem('live_trades') || '[]'));
   const [horarioMemory, setHorarioMemory] = useState(JSON.parse(localStorage.getItem('horario_memory') || '{}'));
+  const [assetBrainMemory, setAssetBrainMemory] = useState(JSON.parse(localStorage.getItem('asset_brain_memory') || '[]'));
   
   // NUEVO: Oportunidades Cercanas, Bitácora y Calendario
   const [nearMisses, setNearMisses] = useState(JSON.parse(localStorage.getItem('near_misses') || '[]'));
@@ -294,6 +295,10 @@ const App = () => {
           setHorarioMemory(data.timeMemory);
           localStorage.setItem('horario_memory', JSON.stringify(data.timeMemory));
         }
+        if (data.assetMemory) {
+          setAssetBrainMemory(data.assetMemory);
+          localStorage.setItem('asset_brain_memory', JSON.stringify(data.assetMemory));
+        }
         if (auth.currentUser) {
           try {
             await setDoc(doc(db, 'user_data', auth.currentUser.uid), { botMemory: data }, { merge: true });
@@ -540,6 +545,7 @@ const App = () => {
             { id: 'panel', icon: Database, label: 'DASHBOARD' },
             { id: 'estrategias', icon: Zap, label: 'STRATEGIES' },
             { id: 'horarios', icon: Clock, label: 'HORARIOS' },
+            { id: 'cerebro', icon: Cpu, label: 'CEREBRO' },
             { id: 'ajustes', icon: Settings, label: 'SETTINGS' },
           ].map((item) => (
             <button
@@ -1323,6 +1329,221 @@ const App = () => {
                     </div>
                   </>
                 )}
+              </div>
+            );
+          })()}
+          {activeTab === 'cerebro' && (() => {
+            // assetMemory llega como array de [key, value] pares desde el servidor
+            const assets = assetBrainMemory
+              .map(([name, data]) => {
+                const total = (data.wins || 0) + (data.losses || 0);
+                const winRate = total > 0 ? Math.round(((data.wins || 0) / total) * 100) : 0;
+                return { name, ...data, total, winRate };
+              })
+              .sort((a, b) => b.total - a.total);
+
+            const totalOps = assets.reduce((s, a) => s + a.total, 0);
+            const totalWins = assets.reduce((s, a) => s + (a.wins || 0), 0);
+            const totalLosses = assets.reduce((s, a) => s + (a.losses || 0), 0);
+            const globalRate = totalOps > 0 ? Math.round((totalWins / totalOps) * 100) : 0;
+
+            const requestDump = () => {
+              if (socketRef.current && socketRef.current.connected) {
+                socketRef.current.emit('request_memory_dump');
+              }
+            };
+
+            const exportBrain = () => {
+              const payload = {
+                exportedAt: new Date().toISOString(),
+                assetMemory: assetBrainMemory,
+                timeMemory: horarioMemory
+              };
+              const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `cerebro_bot_${new Date().toLocaleDateString('es-VE').replace(/\//g,'-')}.json`;
+              a.click();
+              URL.revokeObjectURL(url);
+            };
+
+            const importBrain = () => {
+              const input = document.createElement('input');
+              input.type = 'file';
+              input.accept = '.json';
+              input.onchange = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                  try {
+                    const data = JSON.parse(ev.target.result);
+                    if (data.assetMemory && socketRef.current) {
+                      socketRef.current.emit('restore_memory', {
+                        assetMemory: data.assetMemory,
+                        timeMemory: data.timeMemory || {}
+                      });
+                      if (data.assetMemory) { setAssetBrainMemory(data.assetMemory); localStorage.setItem('asset_brain_memory', JSON.stringify(data.assetMemory)); }
+                      if (data.timeMemory) { setHorarioMemory(data.timeMemory); localStorage.setItem('horario_memory', JSON.stringify(data.timeMemory)); }
+                      setSuccessMsg('🧠 Cerebro restaurado con éxito!');
+                      setTimeout(() => setSuccessMsg(''), 4000);
+                    }
+                  } catch(err) { alert('Archivo inválido'); }
+                };
+                reader.readAsText(file);
+              };
+              input.click();
+            };
+
+            const cloudRestore = async () => {
+              if (!user) return;
+              try {
+                const docSnap = await getDoc(doc(db, 'user_data', user.uid));
+                if (docSnap.exists() && docSnap.data().botMemory) {
+                  const saved = docSnap.data().botMemory;
+                  socketRef.current.emit('restore_memory', saved);
+                  if (saved.assetMemory) { setAssetBrainMemory(saved.assetMemory); localStorage.setItem('asset_brain_memory', JSON.stringify(saved.assetMemory)); }
+                  if (saved.timeMemory) { setHorarioMemory(saved.timeMemory); localStorage.setItem('horario_memory', JSON.stringify(saved.timeMemory)); }
+                  setSuccessMsg('☁️ Cerebro restaurado desde la nube!');
+                  setTimeout(() => setSuccessMsg(''), 4000);
+                } else {
+                  alert('No hay backup guardado en la nube todavía.');
+                }
+              } catch(e) { alert('Error al acceder a la nube'); }
+            };
+
+            return (
+              <div className="max-w-6xl mx-auto space-y-8 animate-in fade-in zoom-in duration-500">
+                {/* HEADER */}
+                <div className="flex items-end justify-between flex-wrap gap-4">
+                  <div>
+                    <div className="flex items-center gap-3 mb-2">
+                      <Cpu className="w-8 h-8 text-purple-400" />
+                      <h2 className="text-4xl font-black text-white italic tracking-tighter uppercase">Cerebro del Bot</h2>
+                    </div>
+                    <p className="text-gray-500 font-medium">Memoria neuronal activa · Cada pérdida enseña, cada ganancia afina la estrategia.</p>
+                  </div>
+                  <div className="flex gap-3 flex-wrap">
+                    <button onClick={requestDump} className="flex items-center gap-2 bg-blue-600/20 border border-blue-500/30 text-blue-400 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-blue-600/40 transition-all">
+                      <RefreshCw className="w-3 h-3" /> Sincronizar
+                    </button>
+                    <button onClick={exportBrain} className="flex items-center gap-2 bg-green-600/20 border border-green-500/30 text-green-400 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-green-600/40 transition-all">
+                      <TrendingUp className="w-3 h-3" /> Exportar .json
+                    </button>
+                    <button onClick={importBrain} className="flex items-center gap-2 bg-yellow-600/20 border border-yellow-500/30 text-yellow-400 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-yellow-600/40 transition-all">
+                      <Server className="w-3 h-3" /> Importar backup
+                    </button>
+                    <button onClick={cloudRestore} className="flex items-center gap-2 bg-purple-600/20 border border-purple-500/30 text-purple-400 px-4 py-2 rounded-xl font-black text-xs uppercase tracking-widest hover:bg-purple-600/40 transition-all">
+                      <Globe className="w-3 h-3" /> Restaurar nube ☁️
+                    </button>
+                  </div>
+                </div>
+
+                {/* STATS GLOBALES */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  {[
+                    { label: 'Activos aprendidos', value: assets.length, color: 'text-purple-400' },
+                    { label: 'Total operaciones', value: totalOps, color: 'text-white' },
+                    { label: 'Total ganadas', value: totalWins, color: 'text-green-400' },
+                    { label: 'Efectividad global', value: `${globalRate}%`, color: globalRate >= 60 ? 'text-green-400' : globalRate >= 50 ? 'text-yellow-400' : 'text-red-400' },
+                  ].map(s => (
+                    <div key={s.label} className="bg-[#0d121f] rounded-[24px] border border-white/5 p-5 text-center">
+                      <div className={`text-3xl font-black ${s.color}`}>{s.value}</div>
+                      <div className="text-[9px] text-gray-600 uppercase font-black tracking-widest mt-1">{s.label}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {assets.length === 0 ? (
+                  <div className="bg-[#0d121f] rounded-[40px] border border-white/5 p-16 text-center">
+                    <Cpu className="w-16 h-16 text-purple-500/30 mx-auto mb-4" />
+                    <h3 className="text-2xl font-black text-white mb-2">Cerebro vacío</h3>
+                    <p className="text-gray-500 text-sm max-w-sm mx-auto">El bot aún no ha aprendido nada. Inicia un ciclo de operaciones y el cerebro comenzará a registrar el aprendizaje automáticamente.</p>
+                    <div className="flex gap-3 justify-center mt-6">
+                      <button onClick={requestDump} className="bg-purple-600 text-white px-6 py-3 rounded-2xl font-black text-sm hover:bg-purple-500 transition-all">Cargar desde servidor</button>
+                      <button onClick={cloudRestore} className="bg-blue-600 text-white px-6 py-3 rounded-2xl font-black text-sm hover:bg-blue-500 transition-all">Restaurar desde nube ☁️</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-[#0d121f] rounded-[40px] border border-white/5 p-8">
+                    <div className="flex items-center justify-between mb-6">
+                      <h3 className="text-sm font-black uppercase tracking-[0.3em] text-gray-500">Memoria por Activo ({assets.length})</h3>
+                      <div className="flex gap-4 text-[9px] font-black uppercase tracking-widest">
+                        <span className="text-green-400">■ &gt;=65% efectivo</span>
+                        <span className="text-yellow-400">■ 50-64%</span>
+                        <span className="text-red-400">■ &lt;50%</span>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {assets.map(a => {
+                        const eff = a.winRate >= 65 ? 'green' : a.winRate >= 50 ? 'yellow' : 'red';
+                        const border = eff === 'green' ? 'border-green-500/30 hover:border-green-400/60' : eff === 'yellow' ? 'border-yellow-500/30 hover:border-yellow-400/60' : 'border-red-500/20 hover:border-red-400/40';
+                        const badge = eff === 'green' ? 'bg-green-500/20 text-green-400' : eff === 'yellow' ? 'bg-yellow-500/20 text-yellow-400' : 'bg-red-500/20 text-red-400';
+                        const rsiCallDelta = 20 - (a.rsiCall ?? 20);
+                        const rsiPutDelta = (a.rsiPut ?? 80) - 80;
+                        return (
+                          <div key={a.name} className={`bg-white/3 rounded-3xl border p-5 transition-all ${border}`}>
+                            <div className="flex items-start justify-between mb-3">
+                              <div>
+                                <div className="text-xs font-black text-white uppercase">{a.name}</div>
+                                <div className="text-[9px] text-gray-600 font-bold mt-0.5">{a.total} ops registradas</div>
+                              </div>
+                              <div className={`text-[10px] font-black px-2 py-1 rounded-lg ${badge}`}>{a.winRate}%</div>
+                            </div>
+                            {/* Barra win/loss */}
+                            <div className="flex rounded-full overflow-hidden h-2 mb-3 bg-white/5">
+                              {a.total > 0 && <>
+                                <div className="bg-green-500 h-full transition-all" style={{width:`${(a.wins/a.total)*100}%`}} />
+                                <div className="bg-red-500 h-full transition-all" style={{width:`${(a.losses/a.total)*100}%`}} />
+                              </>}
+                            </div>
+                            <div className="flex justify-between text-[9px] font-black mb-3">
+                              <span className="text-green-400">{a.wins || 0} G</span>
+                              <span className="text-red-400">{a.losses || 0} P</span>
+                            </div>
+                            {/* Umbrales aprendidos */}
+                            <div className="grid grid-cols-2 gap-2 bg-black/30 rounded-2xl p-3">
+                              <div>
+                                <div className="text-[8px] text-gray-600 uppercase font-black tracking-widest mb-1">RSI CALL</div>
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[11px] font-black text-blue-300">{(a.rsiCall ?? 20).toFixed(0)}</span>
+                                  {rsiCallDelta > 0 && <span className="text-[8px] text-red-400 font-black">▼{rsiCallDelta}</span>}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[8px] text-gray-600 uppercase font-black tracking-widest mb-1">RSI PUT</div>
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[11px] font-black text-blue-300">{(a.rsiPut ?? 80).toFixed(0)}</span>
+                                  {rsiPutDelta > 0 && <span className="text-[8px] text-red-400 font-black">▲{rsiPutDelta}</span>}
+                                </div>
+                              </div>
+                              <div>
+                                <div className="text-[8px] text-gray-600 uppercase font-black tracking-widest mb-1">CCI CALL</div>
+                                <span className="text-[11px] font-black text-purple-300">{(a.cciCall ?? -150).toFixed(0)}</span>
+                              </div>
+                              <div>
+                                <div className="text-[8px] text-gray-600 uppercase font-black tracking-widest mb-1">CCI PUT</div>
+                                <span className="text-[11px] font-black text-purple-300">{(a.cciPut ?? 150).toFixed(0)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* INFO BACKUP */}
+                <div className="bg-purple-500/5 border border-purple-500/20 rounded-[30px] p-6 flex gap-4 items-start">
+                  <Shield className="w-6 h-6 text-purple-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="text-sm font-black text-purple-300 mb-1">Sistema de Respaldo Automático Activo</div>
+                    <div className="text-[11px] text-gray-500 leading-relaxed">
+                      El cerebro del bot se sincroniza automáticamente con Firebase cada 60 segundos. Si el servidor de Railway se reinicia o cae, el cerebro se restaura solo al reconectar. También puedes exportar el archivo .json en cualquier momento como respaldo manual, o restaurar desde la nube con el botón de arriba.
+                    </div>
+                  </div>
+                </div>
               </div>
             );
           })()}
