@@ -810,20 +810,24 @@ const App = () => {
                     
                     {/* LIVE TRADES RADAR (NUEVO) */}
                     <div className="space-y-2">
-                       {liveTrades.length > 0 ? liveTrades.map((t, i) => (
-                         <div key={i} className="bg-white/5 p-3 rounded-2xl border border-white/5 flex items-center justify-between animate-in slide-in-from-top-2">
-                            <div className="flex items-center gap-3">
-                               <div className={`w-1.5 h-6 rounded-full ${t.winner ? 'bg-green-500' : 'bg-red-500'}`} />
-                               <div>
-                                 <span className="text-[9px] font-black text-white uppercase block">{t.asset}</span>
-                                 <span className="text-[8px] text-gray-500 font-bold">{t.displayTime || t.time || new Date().toLocaleTimeString()}</span>
-                               </div>
-                            </div>
-                            <span className={`text-[8px] font-black uppercase ${t.winner ? 'text-green-500' : 'text-red-500'}`}>
-                               {t.winner ? '✅ WIN' : '❌ LOSS'}
-                            </span>
-                         </div>
-                       )) : (
+                       {liveTrades.length > 0 ? liveTrades.map((t, i) => {
+                          const isWin = t.result && t.result.includes('GANADA');
+                          const isPending = !t.result || t.result.includes('PROCESANDO') || t.result.includes('EN CURSO') || t.result.includes('ENVIANDO');
+                          return (
+                          <div key={i} className="bg-white/5 p-3 rounded-2xl border border-white/5 flex items-center justify-between animate-in slide-in-from-top-2">
+                             <div className="flex items-center gap-3">
+                                <div className={`w-1.5 h-6 rounded-full ${isPending ? 'bg-yellow-500 animate-pulse' : isWin ? 'bg-green-500' : 'bg-red-500'}`} />
+                                <div>
+                                  <span className="text-[9px] font-black text-white uppercase block">{t.asset}</span>
+                                  <span className="text-[8px] text-gray-500 font-bold">{t.displayTime || t.time || new Date().toLocaleTimeString()}</span>
+                                </div>
+                             </div>
+                             <span className={`text-[8px] font-black uppercase ${isPending ? 'text-yellow-400 animate-pulse' : isWin ? 'text-green-500' : 'text-red-500'}`}>
+                                {isPending ? '⏳ EN CURSO' : isWin ? '✅ WIN' : '❌ LOSS'}
+                             </span>
+                          </div>
+                          );
+                       }) : (
                          <div className="text-[8px] text-gray-600 font-bold uppercase text-center py-2 opacity-50">Esperando Resultados Live...</div>
                        )}
                     </div>
