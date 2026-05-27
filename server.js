@@ -255,15 +255,15 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
         if (session.focusAssets && session.focusAssets.length > 0) {
             session.hunterLoops = (session.hunterLoops || 0) + 1;
             
-            // Expiración del Modo Cazador: Si lleva ~2 minutos (45 loops) atascado en los mismos activos,
+            // Expiración del Modo Cazador: Si lleva ~30 segundos (15 loops) atascado en los mismos activos,
             // forzamos un reseteo para que dé una vuelta global y no se pierda nuevas oportunidades.
-            if (session.hunterLoops > 45) {
+            if (session.hunterLoops > 15) {
                 session.focusAssets = [];
                 session.hunterLoops = 0;
             } else {
                 ACTIVOS = session.focusAssets;
                 isFocused = true;
-                s.phase = `🎯 Modo Cazador: Enfocado en ${ACTIVOS.length} activos... (Caduca en ${46 - session.hunterLoops})`;
+                s.phase = `🎯 Modo Cazador: Enfocado en ${ACTIVOS.length} activos... (Caduca en ${16 - session.hunterLoops})`;
                 io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
             }
         } else {
