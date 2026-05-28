@@ -56,6 +56,9 @@ const App = () => {
   const backtestConfigRef = useRef(backtestConfig);
   useEffect(() => { backtestConfigRef.current = backtestConfig; }, [backtestConfig]);
 
+  const isTestingRef = useRef(isTesting);
+  useEffect(() => { isTestingRef.current = isTesting; }, [isTesting]);
+
   // 1. GESTIÓN DE AUTENTICACIÓN FIREBASE
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (u) => {
@@ -107,6 +110,19 @@ const App = () => {
         addLog("📶 Enlace Activo: " + gatewayUrl);
         socketRef.current.emit('auth_link', user.uid);
 
+        // AUTO-CONEXIÓN AL BROKER SI SE PIERDE LA SESIÓN DEL SERVIDOR
+        const savedEmail = localStorage.getItem('iq_email');
+        const savedPass = localStorage.getItem('iq_pass');
+        if (savedEmail && savedPass) {
+            setIsLinking(true);
+            setSuccessMsg("⏳ RECONECTANDO CON EL CORREDOR...");
+            socketRef.current.emit('connect_iq', {
+                uid: user.uid,
+                email: savedEmail,
+                password: savedPass
+            });
+        }
+
         // Restaurar memoria desde Firebase al conectar
         import('firebase/firestore').then(({doc, getDoc}) => {
             getDoc(doc(db, 'user_data', user.uid)).then(docSnap => {
@@ -139,6 +155,40 @@ const App = () => {
         setBrokerConnected(true);
         setSuccessMsg("¡VINCULACION EXITOSA! 🎉");
         setTimeout(() => setSuccessMsg(''), 5000);
+
+        // AUTO-RECUPERACIÓN DE CICLO ACTIVO DESPUÉS DE LA VINCULACIÓN
+        setTimeout(() => {
+            const activeCycleStr = localStorage.getItem('active_cycle');
+            if (activeCycleStr) {
+                try {
+                    const activeCycle = JSON.parse(activeCycleStr);
+                    if (activeCycle && activeCycle.active && !isTestingRef.current) {
+                        addLog("🧠 Detectado ciclo previo inactivo. Solicitando recuperación al motor...");
+                        setIsTesting(true);
+                        setBacktestPhase(activeCycle.phase || 'Resumiendo Ciclo...');
+                        setBacktestConfig(activeCycle.config);
+                        backtestConfigRef.current = activeCycle.config;
+
+                        socketRef.current.emit('start_live_bot', {
+                            account: activeCycle.config.account,
+                            amount: activeCycle.config.amount,
+                            cycles: activeCycle.config.cycles,
+                            restoreState: {
+                                id: activeCycle.id,
+                                phase: activeCycle.phase,
+                                trades: activeCycle.trades,
+                                w: activeCycle.w,
+                                l: activeCycle.l,
+                                completedTrades: activeCycle.completedTrades || activeCycle.trades,
+                                report: activeCycle.report
+                            }
+                        });
+                    }
+                } catch(e) {
+                    console.error("Error al auto-recuperar ciclo:", e);
+                }
+            }
+        }, 2000);
       });
 
       socketRef.current.on('iq_error', (data) => {
@@ -221,6 +271,23 @@ const App = () => {
             report: data.report || [] 
           }));
 
+          // GUARDAR ESTADO DEL CICLO ACTIVO EN LOCALSTORAGE
+          localStorage.setItem('active_cycle', JSON.stringify({
+            active: true,
+            id: data.id,
+            phase: data.phase,
+            trades: total,
+            w: w,
+            l: l,
+            completedTrades: data.completedTrades || total,
+            report: data.report || [],
+            config: {
+              account: currentConfig.account,
+              amount: currentConfig.amount,
+              cycles: currentConfig.cycles
+            }
+          }));
+
           // SINCRONIZACIÓN EN TIEMPO REAL DE LA BITÁCORA PARA CICLOS LARGOS
           if (data.id && data.report && data.report.length > 0) {
             const today = new Date().toLocaleDateString();
@@ -298,6 +365,19 @@ const App = () => {
             report: data.report || []
           });
 
+          // GUARDAR ESTADO DEL CICLO ACTIVO EN LOCALSTORAGE
+          localStorage.setItem('active_cycle', JSON.stringify({
+            active: true,
+            id: data.id || Date.now(),
+            phase: data.phase || 'Restaurando Sesión...',
+            trades: total,
+            w: w,
+            l: l,
+            completedTrades: data.completedTrades || total,
+            report: data.report || [],
+            config: restoredConfig
+          }));
+
           // SINCRONIZACIÓN EN TIEMPO REAL DE LA BITÁCORA PARA CICLOS RESTAURADOS
           if (data.id && data.report && data.report.length > 0) {
             const today = new Date().toLocaleDateString();
@@ -372,6 +452,7 @@ const App = () => {
       socketRef.current.on('live_bot_finished', (data) => {
         setIsTesting(false);
         setBacktestPhase('');
+        localStorage.removeItem('active_cycle');
         if (data.report) setCycleReport(data.report);
 
         // Calcular resultados finales del ciclo
@@ -562,6 +643,7 @@ const App = () => {
     if (socketRef.current) {
       socketRef.current.emit('stop_live_bot');
     }
+    localStorage.removeItem('active_cycle');
   };
   
 

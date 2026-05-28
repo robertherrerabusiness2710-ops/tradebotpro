@@ -551,78 +551,84 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
     // WATCHDOG: Vigilante que resuelve operaciones zombie cada 30 segundos
     if (!session.watchdog) {
         session.watchdog = setInterval(() => {
-            if (!session.botState || !session.botActivo) return;
-            const s = session.botState;
-            const now = Date.now();
-            const ZOMBIE_THRESHOLD = 85000; // 85 segundos = más que el fallback de 70s
-            let zombiesFound = false;
+            try {
+                if (!session.botState || !session.botActivo) return;
+                const s = session.botState;
+                const now = Date.now();
+                const ZOMBIE_THRESHOLD = 85000; // 85 segundos = más que el fallback de 70s
+                let zombiesFound = false;
 
-            // 1) Revisar activeTrades por entradas viejas no resueltas
-            if (session.activeTrades) {
-                session.activeTrades.forEach((trade, tradeId) => {
-                    if (!trade.resolved && trade.addedAt && (now - trade.addedAt) > ZOMBIE_THRESHOLD) {
-                        console.log(`[WATCHDOG] Zombie detectado: ${trade.name} (${tradeId}), forzando resolución.`);
-                        trade.resolved = true;
-                        if (trade.timeout) clearTimeout(trade.timeout);
-                        trade.ts.result = 'DESCONOCIDO ⚠️';
-                        trade.ts.color = 'text-gray-400 font-black';
-                        s.l++;
-                        punishAsset(trade.name, trade.dir);
-                        io.to(uid).emit('live_trade_result', trade.ts);
-                        io.to(uid).emit('live_bot_update', { 
-                            id: s.id,
-                            phase: `⚠️ Watchdog: Operación zombie de ${trade.name} resuelta`, 
-                            trades: s.trades, w: s.w, l: s.l, report: s.report 
-                        });
-                        s.completedTrades++;
-                        session.activeTrades.delete(tradeId);
-                        zombiesFound = true;
-                    }
-                });
-            }
-
-            // 2) Revisar s.report por entradas en PROCESANDO sin entrada en activeTrades
-            if (s.report) {
-                const STUCK_STATES = ['PROCESANDO VELA... ⏳', 'PROCESANDO... 📈', 'ENVIANDO A BROKER... 🎯', 'EN CURSO 📈', 'PROCESANDO...'];
-                s.report.forEach(t => {
-                    if (STUCK_STATES.includes(t.result) && t.id && (now - t.id) > ZOMBIE_THRESHOLD) {
-                        const alreadyTracked = session.activeTrades && Array.from(session.activeTrades.values()).some(at => at.ts === t);
-                        if (!alreadyTracked) {
-                            console.log(`[WATCHDOG] Huerfano en report: ${t.asset}, forzando resolución.`);
-                            t.result = 'DESCONOCIDO ⚠️';
-                            t.color = 'text-gray-400 font-black';
+                // 1) Revisar activeTrades por entradas viejas no resueltas
+                if (session.activeTrades) {
+                    session.activeTrades.forEach((trade, tradeId) => {
+                        if (!trade.resolved && trade.addedAt && (now - trade.addedAt) > ZOMBIE_THRESHOLD) {
+                            console.log(`[WATCHDOG] Zombie detectado: ${trade.name} (${tradeId}), forzando resolución.`);
+                            trade.resolved = true;
+                            if (trade.timeout) clearTimeout(trade.timeout);
+                            trade.ts.result = 'DESCONOCIDO ⚠️';
+                            trade.ts.color = 'text-gray-400 font-black';
                             s.l++;
-                            s.completedTrades++;
-                            io.to(uid).emit('live_trade_result', t);
+                            punishAsset(trade.name, trade.dir);
+                            io.to(uid).emit('live_trade_result', trade.ts);
                             io.to(uid).emit('live_bot_update', { 
                                 id: s.id,
-                                phase: `⚠️ Watchdog: Resolviendo operación huérfana`, 
+                                phase: `⚠️ Watchdog: Operación zombie de ${trade.name} resuelta`, 
                                 trades: s.trades, w: s.w, l: s.l, report: s.report 
                             });
+                            s.completedTrades++;
+                            session.activeTrades.delete(tradeId);
                             zombiesFound = true;
                         }
-                    }
-                });
-            }
+                    });
+                }
 
-            if (zombiesFound) checkCycleCompletion(uid, session);
-            
-            // 3) Monitor de Salud del Motor Principal
-            const allClean = s.report ? s.report.every(t => !STUCK_STATES.includes(t.result)) : true;
-            if (allClean && !session.isLooping && s.trades < s.cycles) {
-                console.log(`[WATCHDOG] Motor atascado detectado (trades ${s.trades}/${s.cycles}). Reactivando Motor...`);
-                // Encontrar el balanceId activo de la sesión
-                const profile = session.profile;
-                const typeId = s.account === 'real' ? 1 : 4;
-                const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
-                const balanceId = balanceSelect ? balanceSelect.id : profile.balance_id;
-                iniciarMotorBot(uid, session, balanceId, s.amount);
-            }
-            
-            // 4) Forzar cierre si ya terminó pero se quedó trabado en UI
-            if (allClean && !session.isLooping && s.trades >= s.cycles && !s.finishedFlag) {
-                console.log(`[WATCHDOG] Forzando cierre de ciclo (UI congelada).`);
-                checkCycleCompletion(uid, session);
+                // 2) Revisar s.report por entradas en PROCESANDO sin entrada en activeTrades
+                const STUCK_STATES = ['PROCESANDO VELA... ⏳', 'PROCESANDO... 📈', 'ENVIANDO A BROKER... 🎯', 'EN CURSO 📈', 'PROCESANDO...'];
+                if (s.report) {
+                    s.report.forEach(t => {
+                        if (STUCK_STATES.includes(t.result) && t.id && (now - t.id) > ZOMBIE_THRESHOLD) {
+                            const alreadyTracked = session.activeTrades && Array.from(session.activeTrades.values()).some(at => at.ts === t);
+                            if (!alreadyTracked) {
+                                console.log(`[WATCHDOG] Huerfano en report: ${t.asset}, forzando resolución.`);
+                                t.result = 'DESCONOCIDO ⚠️';
+                                t.color = 'text-gray-400 font-black';
+                                s.l++;
+                                s.completedTrades++;
+                                io.to(uid).emit('live_trade_result', t);
+                                io.to(uid).emit('live_bot_update', { 
+                                    id: s.id,
+                                    phase: `⚠️ Watchdog: Resolviendo operación huérfana`, 
+                                    trades: s.trades, w: s.w, l: s.l, report: s.report 
+                                });
+                                zombiesFound = true;
+                            }
+                        }
+                    });
+                }
+
+                if (zombiesFound) checkCycleCompletion(uid, session);
+                
+                // 3) Monitor de Salud del Motor Principal
+                const allClean = s.report ? s.report.every(t => !STUCK_STATES.includes(t.result)) : true;
+                if (allClean && !session.isLooping && s.trades < s.cycles) {
+                    console.log(`[WATCHDOG] Motor atascado detectado (trades ${s.trades}/${s.cycles}). Reactivando Motor...`);
+                    // Encontrar el balanceId activo de la sesión
+                    const profile = session.profile;
+                    const typeId = s.account === 'real' ? 1 : 4;
+                    const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
+                    const balanceId = balanceSelect ? balanceSelect.id : (profile ? profile.balance_id : null);
+                    if (balanceId) {
+                        iniciarMotorBot(uid, session, balanceId, s.amount);
+                    }
+                }
+                
+                // 4) Forzar cierre si ya terminó pero se quedó trabado en UI
+                if (allClean && !session.isLooping && s.trades >= s.cycles && !s.finishedFlag) {
+                    console.log(`[WATCHDOG] Forzando cierre de ciclo (UI congelada).`);
+                    checkCycleCompletion(uid, session);
+                }
+            } catch (err) {
+                console.error("[WATCHDOG ERROR] Fallo en iteración de watchdog:", err);
             }
         }, 30000);
     }
@@ -714,6 +720,7 @@ io.on('connection', (socket) => {
                 
                 // Emitir restauración completa de estado al reconectar
                 socket.emit('bot_restored_state', {
+                    id: session.botState.id,
                     phase: session.botState.phase,
                     account: session.botState.account,
                     amount: session.botState.amount,
@@ -721,6 +728,7 @@ io.on('connection', (socket) => {
                     w: session.botState.w,
                     l: session.botState.l,
                     trades: session.botState.trades,
+                    completedTrades: session.botState.completedTrades || 0,
                     report: session.botState.report || []
                 });
                 
@@ -960,25 +968,49 @@ io.on('connection', (socket) => {
         const session = userSessions.get(socket.uid);
         if (!session) return;
         if (session.botActivo) { session.botActivo = false; if (session.botTimeout) clearTimeout(session.botTimeout); }
-        const { account, cycles, amount } = config;
+        const { account, cycles, amount, restoreState } = config;
         const profile = session.profile;
         const typeId = account === 'real' ? 1 : 4;
         const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
         const balanceId = balanceSelect ? balanceSelect.id : profile.balance_id;
+        
         session.botState = { 
-            id: Date.now(), 
+            id: restoreState?.id || Date.now(), 
             active: true, 
-            phase: 'Iniciando...', 
-            trades: 0, 
-            w: 0, 
-            l: 0, 
+            phase: restoreState?.phase || 'Iniciando...', 
+            trades: restoreState?.trades || 0, 
+            w: restoreState?.w || 0, 
+            l: restoreState?.l || 0, 
             account, 
             amount: Number(amount), 
             cycles: Number(cycles), 
-            report: [], 
-            completedTrades: 0 
+            report: restoreState?.report || [], 
+            completedTrades: restoreState?.completedTrades || 0 
         };
-        session.botActivo = true; session.scannedAssets = []; session.isLooping = false;
+        session.botActivo = true; 
+        session.scannedAssets = []; 
+        session.isLooping = false;
+        
+        // Si hay operaciones activas en curso en el reporte, reconstruir activeTrades
+        session.activeTrades = new Map();
+        if (restoreState?.report) {
+            const STUCK_STATES = ['PROCESANDO VELA... ⏳', 'PROCESANDO... 📈', 'ENVIANDO A BROKER... 🎯', 'EN CURSO 📈', 'PROCESANDO...'];
+            restoreState.report.forEach(t => {
+                if (STUCK_STATES.includes(t.result)) {
+                    const tempOptionId = `temp-${t.id || Date.now()}`;
+                    session.activeTrades.set(tempOptionId, {
+                        ts: t,
+                        dir: t.side ? t.side.toLowerCase() : 'call',
+                        name: t.asset,
+                        id: t.asset,
+                        entryPrice: t.entry,
+                        resolved: false,
+                        addedAt: t.id || Date.now()
+                    });
+                }
+            });
+        }
+        
         iniciarMotorBot(socket.uid, session, balanceId, Number(amount));
     });
 
