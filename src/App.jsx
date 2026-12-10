@@ -58,6 +58,38 @@ const App = () => {
 
   const isTestingRef = useRef(isTesting);
   useEffect(() => { isTestingRef.current = isTesting; }, [isTesting]);
+  const serverStateRestoredRef = useRef(false);
+  const activeCycleIdRef = useRef(null);
+  const endedCycleIdsRef = useRef(new Set());
+  const justFinishedRef = useRef(false);
+
+  const upsertDailyLogCycle = React.useCallback((cycleEntry) => {
+    const today = new Date().toLocaleDateString();
+    setDailyLogs(prev => {
+      const dayData = prev[today] || { cycles: [], totalWins: 0, totalLosses: 0, totalProfit: 0 };
+      const existingCycles = dayData.cycles || [];
+      const existsIdx = existingCycles.findIndex(c => c.id === cycleEntry.id);
+      const newCycles = [...existingCycles];
+
+      if (existsIdx >= 0) {
+        cycleEntry.startTime = newCycles[existsIdx].startTime || cycleEntry.startTime;
+        newCycles[existsIdx] = cycleEntry;
+      } else {
+        newCycles.unshift(cycleEntry);
+      }
+
+      const totalWins = newCycles.reduce((s, c) => s + (c.wins || 0), 0);
+      const totalLosses = newCycles.reduce((s, c) => s + (c.losses || 0), 0);
+      const totalProfit = newCycles.reduce((s, c) => s + (c.profit || 0), 0);
+      const updated = { ...prev, [today]: { cycles: newCycles, totalWins, totalLosses, totalProfit } };
+
+      localStorage.setItem('daily_logs', JSON.stringify(updated));
+      if (auth.currentUser) {
+        setDoc(doc(db, 'user_data', auth.currentUser.uid), { dailyLogs: updated }, { merge: true }).catch(() => {});
+      }
+      return updated;
+    });
+  }, []);
 
   // 1. GESTIÓN DE AUTENTICACIÓN FIREBASE
   useEffect(() => {
@@ -67,12 +99,23 @@ const App = () => {
         try {
           const docRef = doc(db, 'user_data', u.uid);
           const docSnap = await getDoc(docRef);
-          if (docSnap.exists() && docSnap.data().dailyLogs) {
-            setDailyLogs(prev => {
-              const merged = { ...prev, ...docSnap.data().dailyLogs };
-              localStorage.setItem('daily_logs', JSON.stringify(merged));
-              return merged;
-            });
+          if (docSnap.exists()) {
+            const cloudData = docSnap.data();
+            
+            if (cloudData.dailyLogs) {
+              setDailyLogs(prev => {
+                const merged = { ...prev, ...cloudData.dailyLogs };
+                localStorage.setItem('daily_logs', JSON.stringify(merged));
+                return merged;
+              });
+            }
+
+            // Sincronizar Enlace Nube (Gateway) desde Firestore
+            if (cloudData.gatewayUrl && cloudData.gatewayUrl !== localStorage.getItem('trade_gateway')) {
+              localStorage.setItem('trade_gateway', cloudData.gatewayUrl);
+              setGatewayUrl(cloudData.gatewayUrl);
+              addLog("🌐 Enlace Nube sincronizado desde la nube: " + cloudData.gatewayUrl);
+            }
           }
         } catch (e) {
           console.error("Error sincronizando bitácora desde la nube:", e);
@@ -99,9 +142,15 @@ const App = () => {
     if (socketRef.current) socketRef.current.disconnect();
 
     try {
-      socketRef.current = io(gatewayUrl, { 
-        transports: ['websocket'], 
+      const cleanGateway = gatewayUrl.trim().replace(/\/+$/, '');
+      // Despertar contenedor en frío (Render / Koyeb) con petición HTTP ligera
+      fetch(`${cleanGateway}/health`, { mode: 'cors' }).catch(() => {});
+
+      socketRef.current = io(cleanGateway, { 
+        transports: ['polling', 'websocket'], 
         reconnection: true,
+        reconnectionDelay: 2000,
+        reconnectionDelayMax: 10000,
         path: '/socket.io'
       });
 
@@ -123,14 +172,13 @@ const App = () => {
             });
         }
 
-        // Restaurar memoria desde Firebase al conectar
-        import('firebase/firestore').then(({doc, getDoc}) => {
-            getDoc(doc(db, 'user_data', user.uid)).then(docSnap => {
-                if (docSnap.exists() && docSnap.data().botMemory) {
-                    socketRef.current.emit('restore_memory', docSnap.data().botMemory);
-                }
-            }).catch(()=>{});
-        });
+        // Restaurar memoria desde Firebase al conectar y pedir snapshot actualizado al servidor
+        socketRef.current.emit('request_memory_dump');
+        getDoc(doc(db, 'user_data', user.uid)).then(docSnap => {
+            if (docSnap.exists() && docSnap.data().botMemory) {
+                socketRef.current.emit('restore_memory', docSnap.data().botMemory);
+            }
+        }).catch(()=>{});
       });
 
       // Backup de memoria cada 60 segundos
@@ -156,39 +204,9 @@ const App = () => {
         setSuccessMsg("¡VINCULACION EXITOSA! 🎉");
         setTimeout(() => setSuccessMsg(''), 5000);
 
-        // AUTO-RECUPERACIÓN DE CICLO ACTIVO DESPUÉS DE LA VINCULACIÓN
-        setTimeout(() => {
-            const activeCycleStr = localStorage.getItem('active_cycle');
-            if (activeCycleStr) {
-                try {
-                    const activeCycle = JSON.parse(activeCycleStr);
-                    if (activeCycle && activeCycle.active && !isTestingRef.current) {
-                        addLog("🧠 Detectado ciclo previo inactivo. Solicitando recuperación al motor...");
-                        setIsTesting(true);
-                        setBacktestPhase(activeCycle.phase || 'Resumiendo Ciclo...');
-                        setBacktestConfig(activeCycle.config);
-                        backtestConfigRef.current = activeCycle.config;
-
-                        socketRef.current.emit('start_live_bot', {
-                            account: activeCycle.config.account,
-                            amount: activeCycle.config.amount,
-                            cycles: activeCycle.config.cycles,
-                            restoreState: {
-                                id: activeCycle.id,
-                                phase: activeCycle.phase,
-                                trades: activeCycle.trades,
-                                w: activeCycle.w,
-                                l: activeCycle.l,
-                                completedTrades: activeCycle.completedTrades || activeCycle.trades,
-                                report: activeCycle.report
-                            }
-                        });
-                    }
-                } catch(e) {
-                    console.error("Error al auto-recuperar ciclo:", e);
-                }
-            }
-        }, 2000);
+        // AUTO-RECUPERACIÓN
+        // El estado se restaura automáticamente mediante 'bot_restored_state' enviado por el servidor al reconectar
+        // No enviamos start_live_bot manualmente desde el cliente para evitar cruzar ciclos viejos con nuevos.
       });
 
       socketRef.current.on('iq_error', (data) => {
@@ -249,13 +267,41 @@ const App = () => {
       });
 
       socketRef.current.on('live_bot_update', (data) => {
+        if (!data || data.active === false) return;
+        if (data.id && endedCycleIdsRef.current.has(data.id)) return;
+        if (activeCycleIdRef.current && data.id && data.id !== activeCycleIdRef.current) return;
+
+        // Si otro dispositivo inició un ciclo mientras este estaba en espera, sincronizar estado activo
+        if (!isTestingRef.current) {
+          if (!data.id) return;
+          activeCycleIdRef.current = data.id;
+          justFinishedRef.current = false;
+          setIsTesting(true);
+        } else if (!activeCycleIdRef.current && data.id) {
+          activeCycleIdRef.current = data.id;
+        }
+
+        if (data.account && data.amount && data.cycles) {
+          const syncedConfig = { account: data.account, amount: Number(data.amount), cycles: Number(data.cycles) };
+          if (
+            backtestConfigRef.current.account !== syncedConfig.account ||
+            backtestConfigRef.current.amount !== syncedConfig.amount ||
+            backtestConfigRef.current.cycles !== syncedConfig.cycles
+          ) {
+            setBacktestConfig(syncedConfig);
+            backtestConfigRef.current = syncedConfig;
+          }
+        }
+
         setBacktestPhase(data.phase);
         if (data.w !== undefined) {
           const currentConfig = backtestConfigRef.current;
+          const amountVal = Number(data.amount ?? currentConfig.amount ?? 10);
+          const accountVal = (data.account ?? currentConfig.account ?? 'demo').toUpperCase();
           const w = data.w ?? 0;
           const l = data.l ?? 0;
           const total = data.trades ?? 0;
-          const netProfit = (w * currentConfig.amount * 0.85) - (l * currentConfig.amount);
+          const netProfit = (w * amountVal * 0.85) - (l * amountVal);
           
           setTestResults(prev => ({ 
             ...(prev || {}),
@@ -266,8 +312,8 @@ const App = () => {
             winRate: total > 0 ? parseFloat(((w / total) * 100).toFixed(1)) : 0,
             profit: netProfit >= 0 ? `+ $${netProfit.toFixed(2)}` : `- $${Math.abs(netProfit).toFixed(2)}`,
             isPositive: netProfit >= 0,
-            amountUsed: currentConfig.amount,
-            accountUsed: currentConfig.account?.toUpperCase() || 'DEMO ACCOUNT',
+            amountUsed: amountVal,
+            accountUsed: accountVal,
             report: data.report || [] 
           }));
 
@@ -282,20 +328,19 @@ const App = () => {
             completedTrades: data.completedTrades || total,
             report: data.report || [],
             config: {
-              account: currentConfig.account,
-              amount: currentConfig.amount,
-              cycles: currentConfig.cycles
+              account: data.account ?? currentConfig.account,
+              amount: amountVal,
+              cycles: Number(data.cycles ?? currentConfig.cycles ?? 10)
             }
           }));
 
           // SINCRONIZACIÓN EN TIEMPO REAL DE LA BITÁCORA PARA CICLOS LARGOS
           if (data.id && data.report && data.report.length > 0) {
-            const today = new Date().toLocaleDateString();
-            const cycleEntry = {
+            upsertDailyLogCycle({
               id: data.id,
               startTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-              account: currentConfig.account?.toUpperCase() || 'DEMO ACCOUNT',
-              amount: currentConfig.amount,
+              account: accountVal,
+              amount: amountVal,
               wins: w,
               losses: l,
               profit: netProfit,
@@ -307,61 +352,57 @@ const App = () => {
                 cci: t.cci,
                 time: t.time
               }))
-            };
-
-            setDailyLogs(prev => {
-              const dayData = prev[today] || { cycles: [], totalWins: 0, totalLosses: 0, totalProfit: 0 };
-              const existingCycles = dayData.cycles || [];
-              const existsIdx = existingCycles.findIndex(c => c.id === cycleEntry.id);
-              let newCycles = [...existingCycles];
-              
-              if (existsIdx >= 0) {
-                cycleEntry.startTime = newCycles[existsIdx].startTime; // Preservar hora de inicio
-                newCycles[existsIdx] = cycleEntry;
-              } else {
-                newCycles.unshift(cycleEntry);
-              }
-              
-              const totalWins = newCycles.reduce((s,c) => s+(c.wins||0), 0);
-              const totalLosses = newCycles.reduce((s,c) => s+(c.losses||0), 0);
-              const totalProfit = newCycles.reduce((s,c) => s+(c.profit||0), 0);
-              const updated = { ...prev, [today]: { cycles: newCycles, totalWins, totalLosses, totalProfit } };
-              
-              localStorage.setItem('daily_logs', JSON.stringify(updated));
-              if (auth.currentUser) {
-                setDoc(doc(db, 'user_data', auth.currentUser.uid), { dailyLogs: updated }, { merge: true });
-              }
-              return updated;
             });
           }
         }
       });
 
       socketRef.current.on('bot_restored_state', (data) => {
-        setIsTesting(true);
-        setBacktestPhase(data.phase || 'Restaurando Sesión...');
-        
-        // Ensure config is restored
-        const restoredConfig = { account: data.account, amount: data.amount, cycles: data.cycles };
-        setBacktestConfig(restoredConfig);
-        backtestConfigRef.current = restoredConfig;
+          serverStateRestoredRef.current = true;
 
-        if (data.w !== undefined) {
-          const w = data.w ?? 0;
-          const l = data.l ?? 0;
-          const total = data.trades ?? 0;
-          const netProfit = (w * data.amount * 0.85) - (l * data.amount);
+          // Solo restaurar la UI si el bot está ACTIVAMENTE corriendo
+          if (!data || data.isActive !== true) {
+            if (activeCycleIdRef.current) {
+              endedCycleIdsRef.current.add(activeCycleIdRef.current);
+            }
+            activeCycleIdRef.current = null;
+            setIsTesting(false);
+            setBacktestPhase('');
+            setScanTelemetry([]);
+            if (!justFinishedRef.current) {
+              setTestResults(null);
+            }
+            localStorage.removeItem('active_cycle');
+            return;
+          }
 
-          setTestResults({ 
-            wins: w, 
-            losses: l, 
+          if (data.id && endedCycleIdsRef.current.has(data.id)) return;
+
+          activeCycleIdRef.current = data.id || activeCycleIdRef.current;
+          justFinishedRef.current = false;
+          setIsTesting(true);
+          setBacktestPhase(data.phase || 'Restaurando Sesión...');
+          
+          const w = data.w || 0;
+          const l = data.l || 0;
+          const total = data.trades || 0;
+          const amountVal = Number(data.amount ?? backtestConfigRef.current.amount ?? 10);
+          const netProfit = (w * amountVal * 0.85) - (l * amountVal);
+          
+          const restoredConfig = { account: data.account || 'demo', amount: amountVal, cycles: Number(data.cycles ?? 10) };
+          setBacktestConfig(restoredConfig);
+          backtestConfigRef.current = restoredConfig;
+          
+          setTestResults({
             trades: total,
+            wins: w,
+            losses: l,
             total: total,
             winRate: total > 0 ? parseFloat(((w / total) * 100).toFixed(1)) : 0,
             profit: netProfit >= 0 ? `+ $${netProfit.toFixed(2)}` : `- $${Math.abs(netProfit).toFixed(2)}`,
             isPositive: netProfit >= 0,
-            amountUsed: data.amount,
-            accountUsed: data.account?.toUpperCase() || 'DEMO ACCOUNT',
+            amountUsed: amountVal,
+            accountUsed: restoredConfig.account.toUpperCase(),
             report: data.report || []
           });
 
@@ -380,12 +421,11 @@ const App = () => {
 
           // SINCRONIZACIÓN EN TIEMPO REAL DE LA BITÁCORA PARA CICLOS RESTAURADOS
           if (data.id && data.report && data.report.length > 0) {
-            const today = new Date().toLocaleDateString();
-            const cycleEntry = {
+            upsertDailyLogCycle({
               id: data.id,
               startTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-              account: data.account?.toUpperCase() || 'DEMO ACCOUNT',
-              amount: data.amount,
+              account: restoredConfig.account.toUpperCase(),
+              amount: amountVal,
               wins: w,
               losses: l,
               profit: netProfit,
@@ -397,36 +437,8 @@ const App = () => {
                 cci: t.cci,
                 time: t.time
               }))
-            };
-
-            setDailyLogs(prev => {
-              const dayData = prev[today] || { cycles: [], totalWins: 0, totalLosses: 0, totalProfit: 0 };
-              const existingCycles = dayData.cycles || [];
-              const existsIdx = existingCycles.findIndex(c => c.id === cycleEntry.id);
-              let newCycles = [...existingCycles];
-              
-              if (existsIdx >= 0) {
-                cycleEntry.startTime = newCycles[existsIdx].startTime;
-                newCycles[existsIdx] = cycleEntry;
-              } else {
-                newCycles.unshift(cycleEntry);
-              }
-              
-              const totalWins = newCycles.reduce((s,c) => s+(c.wins||0), 0);
-              const totalLosses = newCycles.reduce((s,c) => s+(c.losses||0), 0);
-              const totalProfit = newCycles.reduce((s,c) => s+(c.profit||0), 0);
-              const updated = { ...prev, [today]: { cycles: newCycles, totalWins, totalLosses, totalProfit } };
-              
-              localStorage.setItem('daily_logs', JSON.stringify(updated));
-              import('firebase/firestore').then(({ doc, setDoc }) => {
-                if (auth.currentUser) {
-                  setDoc(doc(db, 'user_data', auth.currentUser.uid), { dailyLogs: updated }, { merge: true }).catch(()=>{});
-                }
-              });
-              return updated;
             });
           }
-        }
       });
 
       socketRef.current.on('memory_dump', async (data) => {
@@ -450,87 +462,66 @@ const App = () => {
       });
 
       socketRef.current.on('live_bot_finished', (data) => {
+        if (data.id && activeCycleIdRef.current && data.id !== activeCycleIdRef.current) return;
+        if (data.id) endedCycleIdsRef.current.add(data.id);
+        activeCycleIdRef.current = null;
+
         setIsTesting(false);
         setBacktestPhase('');
+        setScanTelemetry([]);
         localStorage.removeItem('active_cycle');
-        if (data.report) setCycleReport(data.report);
 
         // Calcular resultados finales del ciclo
         const currentConfig = backtestConfigRef.current;
+        const amountVal = Number(data.amount ?? currentConfig.amount ?? 10);
+        const accountVal = (data.account ?? currentConfig.account ?? 'demo').toUpperCase();
         const winCount = data.w || 0;
         const lossCount = data.l || 0;
         const totalTrades = data.trades || 0;
         const winRate = totalTrades > 0 ? ((winCount / totalTrades) * 100).toFixed(1) : '0.0';
-        const profitPerWin = currentConfig.amount * 0.85;
-        const netProfit = (winCount * profitPerWin) - (lossCount * currentConfig.amount);
+        const profitPerWin = amountVal * 0.85;
+        const netProfit = (winCount * profitPerWin) - (lossCount * amountVal);
 
-        setTestResults({
-          trades: totalTrades,
-          wins: winCount,
-          losses: lossCount,
-          winRate: parseFloat(winRate),
-          profit: netProfit >= 0 ? `+ $${netProfit.toFixed(2)}` : `- $${Math.abs(netProfit).toFixed(2)}`,
-          isPositive: netProfit >= 0,
-          amountUsed: currentConfig.amount,
-          accountUsed: currentConfig.account.toUpperCase(),
-          report: data.report || []
-        });
+        if (data.manuallyStopped) {
+          justFinishedRef.current = false;
+          setTestResults(null);
+          if (data.report && data.report.length > 0) setCycleReport(data.report);
+        } else {
+          justFinishedRef.current = true;
+          if (data.report) setCycleReport(data.report);
+          setTestResults({
+            trades: totalTrades,
+            wins: winCount,
+            losses: lossCount,
+            winRate: parseFloat(winRate),
+            profit: netProfit >= 0 ? `+ $${netProfit.toFixed(2)}` : `- $${Math.abs(netProfit).toFixed(2)}`,
+            isPositive: netProfit >= 0,
+            amountUsed: amountVal,
+            accountUsed: accountVal,
+            report: data.report || []
+          });
+        }
 
         // GUARDAR CICLO COMPLETO EN BITÁCORA CON DEDUPLICACIÓN
-        const today = new Date().toLocaleDateString();
-        const cycleEntry = {
-          id: data.id || Date.now(),
-          startTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          account: currentConfig.account.toUpperCase(),
-          amount: currentConfig.amount,
-          wins: winCount,
-          losses: lossCount,
-          profit: netProfit,
-          trades: (data.report || []).map(t => ({
-            asset: t.asset,
-            side: t.side,
-            result: t.result || 'PROCESANDO...',
-            rsi: t.rsi,
-            cci: t.cci,
-            time: t.time
-          }))
-        };
-
-        setDailyLogs(prev => {
-          const dayData = prev[today] || { cycles: [], totalWins: 0, totalLosses: 0, totalProfit: 0 };
-          const existingCycles = dayData.cycles || [];
-          
-          // Deduplicar ciclos por ID para evitar duplicaciones
-          const existsIdx = existingCycles.findIndex(c => c.id === cycleEntry.id);
-          let newCycles = [...existingCycles];
-          if (existsIdx >= 0) {
-            newCycles[existsIdx] = cycleEntry;
-          } else {
-            newCycles.push(cycleEntry);
-          }
-
-          // Recalcular totales del día
-          const totalWins = newCycles.reduce((sum, c) => sum + (c.wins || 0), 0);
-          const totalLosses = newCycles.reduce((sum, c) => sum + (c.losses || 0), 0);
-          const totalProfit = newCycles.reduce((sum, c) => sum + (c.profit || 0), 0);
-
-          const updatedDay = {
-            cycles: newCycles,
-            totalWins,
-            totalLosses,
-            totalProfit
-          };
-
-          const nextState = { ...prev, [today]: updatedDay };
-          localStorage.setItem('daily_logs', JSON.stringify(nextState));
-          
-          if (user) {
-            setDoc(doc(db, 'user_data', user.uid), { dailyLogs: nextState }, { merge: true })
-              .catch(err => console.error("Error subiendo bitácora a la nube:", err));
-          }
-          
-          return nextState;
-        });
+        if (totalTrades > 0 || (data.report && data.report.length > 0)) {
+          upsertDailyLogCycle({
+            id: data.id || Date.now(),
+            startTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            account: accountVal,
+            amount: amountVal,
+            wins: winCount,
+            losses: lossCount,
+            profit: netProfit,
+            trades: (data.report || []).map(t => ({
+              asset: t.asset,
+              side: t.side,
+              result: t.result || 'PROCESANDO...',
+              rsi: t.rsi,
+              cci: t.cci,
+              time: t.time
+            }))
+          });
+        }
 
         addLog(`📊 CICLO FINALIZADO: ${winCount}G - ${lossCount}P | Net: $${netProfit.toFixed(2)}`);
       });
@@ -541,7 +532,7 @@ const App = () => {
     return () => {
       if (socketRef.current) socketRef.current.disconnect();
     };
-  }, [user, gatewayUrl, addLog]);
+  }, [user, gatewayUrl, addLog, upsertDailyLogCycle]);
 
   // FALLBACK LOCAL: Obtener precios de BTC/ETH/SOL directamente de Binance si el socket no los provee
   useEffect(() => {
@@ -584,6 +575,9 @@ const App = () => {
     if (newUrl) {
       localStorage.setItem('trade_gateway', newUrl);
       setGatewayUrl(newUrl);
+      if (auth.currentUser) {
+        setDoc(doc(db, 'user_data', auth.currentUser.uid), { gatewayUrl: newUrl }, { merge: true }).catch(() => {});
+      }
       setSuccessMsg("¡ENLACE NUBE GUARDADO! ✅");
       setTimeout(() => setSuccessMsg(''), 3000);
     }
@@ -623,23 +617,39 @@ const App = () => {
   const runBacktest = () => {
     if(!backtestConfig.amount || backtestConfig.amount < 1) return alert("Ingresa un monto válido");
     
+    const newCycleId = Date.now();
+    activeCycleIdRef.current = newCycleId;
+    justFinishedRef.current = false;
     setIsTesting(true);
     setTestResults(null);
+    setCycleReport(null);
+    setScanTelemetry([]);
     setBacktestPhase('Conectando a Motor de Operaciones en Vivo...');
 
     if (socketRef.current) {
         socketRef.current.emit('start_live_bot', { 
+            id: newCycleId,
             account: backtestConfig.account, 
             amount: backtestConfig.amount,
             cycles: backtestConfig.cycles
         });
     } else {
         alert("El motor no está conectado. Reinicia el enlace.");
+        activeCycleIdRef.current = null;
         setIsTesting(false);
     }
   };
 
   const stopBot = () => {
+    if (activeCycleIdRef.current) {
+      endedCycleIdsRef.current.add(activeCycleIdRef.current);
+    }
+    activeCycleIdRef.current = null;
+    justFinishedRef.current = false;
+    setIsTesting(false);
+    setBacktestPhase('');
+    setTestResults(null);
+    setScanTelemetry([]);
     if (socketRef.current) {
       socketRef.current.emit('stop_live_bot');
     }

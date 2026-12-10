@@ -23,6 +23,14 @@ const app = express();
 app.use(cors({ origin: "*" }));
 app.use(express.static(path.join(__dirname, 'dist')));
 
+app.get('/health', (_req, res) => {
+    res.status(200).json({ ok: true, status: 'online', version: 'v8.5' });
+});
+
+app.get('/', (_req, res) => {
+    res.status(200).json({ ok: true, service: 'TradeBot PRO Backend', version: 'v8.5' });
+});
+
 const server = http.createServer(app);
 const io = new Server(server, {
     cors: { origin: "*", methods: ["GET", "POST"] }
@@ -188,9 +196,42 @@ const rewardAsset = (asset, side) => {
 
 // --- MOTOR BOT (TOP LEVEL) ---
 
+const clearSessionTimersAndTrades = (session) => {
+    if (!session) return;
+    if (session.botTimeout) { clearTimeout(session.botTimeout); session.botTimeout = null; }
+    if (session.retryTimeout) { clearTimeout(session.retryTimeout); session.retryTimeout = null; }
+    if (session.watchdog) { clearInterval(session.watchdog); session.watchdog = null; }
+    if (session.activeTrades) {
+        session.activeTrades.forEach((trade) => {
+            if (trade.timeout) clearTimeout(trade.timeout);
+        });
+        session.activeTrades.clear();
+    }
+};
+
+const cleanupBrokerSession = (session) => {
+    if (!session) return;
+    session.botActivo = false;
+    session.isLooping = false;
+    session.loopCycleId = null;
+    if (session.botState) {
+        session.botState.finishedFlag = true;
+        session.botState.active = false;
+        session.botState = null;
+    }
+    clearSessionTimersAndTrades(session);
+    if (session.mainLoop) { clearInterval(session.mainLoop); session.mainLoop = null; }
+    if (session.passiveScanner) { clearInterval(session.passiveScanner); session.passiveScanner = null; }
+    try {
+        if (session.api?.getIQOptionWs()?.socket()) {
+            session.api.getIQOptionWs().socket().close();
+        }
+    } catch(e) {}
+};
+
 const checkCycleCompletion = (uid, session) => {
     const s = session.botState;
-    if (!s) return;
+    if (!s || s.finishedFlag) return;
     
     const allTradesFinished = s.report.every(t => 
         t.result !== 'PROCESANDO...' && 
@@ -201,22 +242,50 @@ const checkCycleCompletion = (uid, session) => {
     );
 
     if (s.trades >= s.cycles && allTradesFinished) {
-        if (!s.finishedFlag) {
-            s.finishedFlag = true;
-            session.botActivo = false; // CRÍTICO: Asegurar que el bot se marque como inactivo al terminar
-            // Apagar watchdog al completar el ciclo
-            if (session.watchdog) { clearInterval(session.watchdog); session.watchdog = null; }
-            s.phase = `✅ ¡Ciclo completado con éxito! Efectividad: ${s.trades > 0 ? ((s.w / s.trades) * 100).toFixed(0) : 0}%`;
-            io.to(uid).emit('live_bot_finished', { phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
-        }
+        s.finishedFlag = true;
+        s.active = false;
+        session.botActivo = false;
+        session.isLooping = false;
+        session.loopCycleId = null;
+        clearSessionTimersAndTrades(session);
+        s.phase = `✅ ¡Ciclo completado con éxito! Efectividad: ${s.trades > 0 ? ((s.w / s.trades) * 100).toFixed(0) : 0}%`;
+        io.to(uid).emit('live_bot_finished', {
+            id: s.id,
+            phase: s.phase,
+            trades: s.trades,
+            w: s.w,
+            l: s.l,
+            account: s.account,
+            amount: s.amount,
+            cycles: s.cycles,
+            report: s.report
+        });
+        session.botState = null;
     }
 };
 
-function iniciarMotorBot(uid, session, balanceId, amount) {
-    if (session.isLooping) return;
+function iniciarMotorBot(uid, session, balanceId, amount, cycleId) {
+    const runCycleId = cycleId || session.botState?.id;
+    if (!runCycleId) return;
+    if (session.isLooping && session.loopCycleId === runCycleId) return;
+    session.loopCycleId = runCycleId;
     session.isLooping = true;
     const api = session.api;
-    const deadAssets = new Map();
+
+    const isSameActiveCycle = () => Boolean(
+        session.botActivo &&
+        session.botState &&
+        session.botState.id === runCycleId &&
+        !session.botState.finishedFlag
+    );
+
+    const stopLoopIfStale = () => {
+        if (!isSameActiveCycle()) {
+            if (session.loopCycleId === runCycleId) session.isLooping = false;
+            return true;
+        }
+        return false;
+    };
 
     const fetchCandlesSafe = (activeId) => {
         return new Promise((resolve) => {
@@ -237,15 +306,32 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
         });
     };
 
+    const emitLiveUpdate = (s, phase) => {
+        if (!isSameActiveCycle()) return;
+        s.phase = phase;
+        io.to(uid).emit('live_bot_update', {
+            id: s.id,
+            active: true,
+            account: s.account,
+            amount: s.amount,
+            cycles: s.cycles,
+            phase: s.phase,
+            trades: s.trades,
+            w: s.w,
+            l: s.l,
+            completedTrades: s.completedTrades || 0,
+            report: s.report
+        });
+    };
+
     const loop = async () => {
+        if (stopLoopIfStale()) return;
         const s = session.botState;
-        if (!s || !session.botActivo) { session.isLooping = false; return; }
         if (s.trades >= s.cycles) {
             // Detener el escáner recursivo, pero NO emitir live_bot_finished aquí!
             // Porque las operaciones colocadas todavía se están resolviendo en segundo plano.
-            session.isLooping = false;
-            s.phase = `⏳ Esperando cierre de las últimas operaciones...`;
-            io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+            if (session.loopCycleId === runCycleId) session.isLooping = false;
+            emitLiveUpdate(s, `⏳ Esperando cierre de las últimas operaciones...`);
             return;
         }
 
@@ -263,8 +349,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
             } else {
                 ACTIVOS = session.focusAssets;
                 isFocused = true;
-                s.phase = `🎯 Modo Cazador: Enfocado en ${ACTIVOS.length} activos... (Caduca en ${16 - session.hunterLoops})`;
-                io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                emitLiveUpdate(s, `🎯 Modo Cazador: Enfocado en ${ACTIVOS.length} activos... (Caduca en ${16 - session.hunterLoops})`);
             }
         } else {
             session.hunterLoops = 0; // Reiniciar contador si no hay foco
@@ -297,24 +382,25 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
         let foundNearMissesInThisLoop = [];
         
         for (let i = 0; i < ACTIVOS.length; i += BATCH_SIZE) {
-            if (!session.botActivo || s.trades >= s.cycles) break;
+            if (!isSameActiveCycle() || s.trades >= s.cycles) break;
             
             const batch = ACTIVOS.slice(i, i + BATCH_SIZE);
             if (!isFocused) {
-                s.phase = `🔍 Analizando Lote [${i+1} a ${Math.min(i+BATCH_SIZE, ACTIVOS.length)} de ${ACTIVOS.length}]...`;
-                io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                emitLiveUpdate(s, `🔍 Analizando Lote [${i+1} a ${Math.min(i+BATCH_SIZE, ACTIVOS.length)} de ${ACTIVOS.length}]...`);
             }
 
             await Promise.all(batch.map(async (id, index) => {
-                if (!session.botActivo || s.trades >= s.cycles) return;
+                if (!isSameActiveCycle() || s.trades >= s.cycles) return;
                 
                 await new Promise(r => setTimeout(r, index * 40)); // Desfase anti-spam estricto para evitar baneos del broker
+                if (!isSameActiveCycle() || s.trades >= s.cycles) return;
                 
                 const name = knownMarkets.get(id) || `ID:${id}`;
 
                 try {
                     const velas = await fetchCandlesSafe(id);
                     if (!velas || velas.length < 15) return;
+                    if (!isSameActiveCycle() || s.trades >= s.cycles) return;
 
                     const rsi = calcularRSI(velas, 6);
                     const cci = calcularCCI(velas, 14);
@@ -361,7 +447,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
 
                     if (dir) {
                         // Reservar cupo de operación para evitar colisiones en concurrencia
-                        if (s.trades >= s.cycles) return;
+                        if (!isSameActiveCycle() || s.trades >= s.cycles) return;
                         s.trades++;
 
                         // CREAR REGISTRO INMEDIATO EN 'OPERACIONES EN CURSO' PARA EVITAR RETARDOS VISUALES
@@ -380,14 +466,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                         io.to(uid).emit('trade_executed', ts);
                         
                         // Emitir de inmediato para que aparezca en el Dashboard / Strategies en menos de 10ms
-                        io.to(uid).emit('live_bot_update', { 
-                            id: s.id,
-                            phase: `🎯 Señal detectada: ${name}`, 
-                            trades: s.trades, 
-                            w: s.w, 
-                            l: s.l, 
-                            report: s.report 
-                        });
+                        emitLiveUpdate(s, `🎯 Señal detectada: ${name}`);
 
                         // EJECUTAR EN SEGUNDO PLANO DE FORMA NO-BLOQUEANTE (FIRE-AND-FORGET)
                         (async () => {
@@ -396,16 +475,12 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                     await new Promise(r => setTimeout(r, (58 - new Date().getSeconds()) * 1000));
                                 }
 
-                                if (!session.botActivo) { 
-                                    s.trades--; 
-                                    const indexRep = s.report.indexOf(ts);
-                                    if (indexRep !== -1) s.report.splice(indexRep, 1);
-                                    io.to(uid).emit('live_bot_update', { id: s.id, phase: `Apagado. Cancelada: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
-                                    return; 
+                                if (!isSameActiveCycle()) {
+                                    return;
                                 }
 
                                 ts.result = `ENVIANDO A BROKER... 🎯`;
-                                io.to(uid).emit('live_bot_update', { id: s.id, phase: `🎯 Enviando orden: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                emitLiveUpdate(s, `🎯 Enviando orden: ${name}`);
 
                                 let entryPrice = currP;
                                 try {
@@ -413,6 +488,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                     const vN = await fetchCandlesSafe(id);
                                     if (vN && vN.length > 0) entryPrice = vN[vN.length - 1].close;
                                 } catch(e) {}
+                                if (!isSameActiveCycle()) return;
                                 ts.entry = entryPrice;
 
                                 // CRITICO: Envolver la orden en un timeout estricto. Si IQ Option ignora la petición, no nos quedamos colgados.
@@ -420,10 +496,11 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                     api.sendOrderBinary(id, dir, iqOptionExpired(1), balanceId, 0, amount || s.amount),
                                     new Promise((_, rej) => setTimeout(() => rej(new Error('Broker no responde (Timeout)')), 10000))
                                 ]);
+                                if (!isSameActiveCycle()) return;
                                 
                                 ts.result = `PROCESANDO... 📈`;
                                 ts.color = 'text-yellow-400 font-black animate-pulse';
-                                io.to(uid).emit('live_bot_update', { id: s.id, phase: `📈 Operación en curso: ${name}`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                emitLiveUpdate(s, `📈 Operación en curso: ${name}`);
 
                                 // SINCRONIZAR BALANCE EN SEGUNDO PLANO (NO BLOQUEANTE)
                                 try {
@@ -444,11 +521,13 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                 const optionIdStr = String(optionId);
 
                                 const fallbackTimeout = setTimeout(async () => {
+                                    if (!isSameActiveCycle()) return;
                                     const activeTrade = session.activeTrades?.get(optionIdStr);
-                                    if (activeTrade && !activeTrade.resolved) {
+                                    if (activeTrade && !activeTrade.resolved && activeTrade.cycleId === runCycleId) {
                                         activeTrade.resolved = true;
                                         try {
                                             let vC = await fetchCandlesSafe(id);
+                                            if (!isSameActiveCycle()) return;
                                             let closePrice = entryPrice;
                                             if (vC && vC.length > 0) {
                                                 vC = vC.sort((a,b)=>a.from-b.from);
@@ -469,18 +548,12 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                             ts.color = win ? 'text-green-400 font-black' : isEqual ? 'text-yellow-400 font-black' : 'text-red-400 font-black';
 
                                             io.to(uid).emit('live_trade_result', ts);
-                                            io.to(uid).emit('live_bot_update', { 
-                                                id: s.id,
-                                                phase: win ? `Resultado: ${ts.result} (F)` : `🧠 Bot aprendió de ${name} (F)`, 
-                                                trades: s.trades, 
-                                                w: s.w, 
-                                                l: s.l,
-                                                report: s.report
-                                            });
+                                            emitLiveUpdate(s, win ? `Resultado: ${ts.result} (F)` : `🧠 Bot aprendió de ${name} (F)`);
 
                                             s.completedTrades++;
                                             checkCycleCompletion(uid, session);
                                         } catch(e) {
+                                            if (!isSameActiveCycle()) return;
                                             ts.result = 'DESCONOCIDO ⚠️';
                                             ts.color = 'text-yellow-400 font-black';
                                             io.to(uid).emit('live_trade_result', ts);
@@ -506,22 +579,30 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                     }
                                 }, 70000);
 
-                                if (session.activeTrades) {
+                                if (session.activeTrades && isSameActiveCycle()) {
                                     session.activeTrades.set(optionIdStr, {
+                                        cycleId: runCycleId,
                                         ts, dir, name, id, entryPrice, resolved: false, timeout: fallbackTimeout,
                                         addedAt: Date.now()
                                     });
+                                } else {
+                                    clearTimeout(fallbackTimeout);
                                 }
 
                             } catch(err) {
+                                if (!isSameActiveCycle()) return;
                                 s.trades--;
                                 const idxRep = s.report.indexOf(ts);
                                 if (idxRep !== -1) s.report.splice(idxRep, 1);
-                                io.to(uid).emit('live_bot_update', { id: s.id, phase: `⚠️ ${name} no disponible, buscando otro activo...`, trades: s.trades, w: s.w, l: s.l, report: s.report });
+                                emitLiveUpdate(s, `⚠️ ${name} no disponible, buscando otro activo...`);
                                 
                                 // CRÍTICO: Si el loop ya se detuvo pero aún faltan ciclos, reiniciarlo
-                                if (!session.isLooping && session.botActivo && s.trades < s.cycles) {
-                                    setTimeout(() => iniciarMotorBot(uid, session, balanceId, amount), 2000);
+                                if (!session.isLooping && isSameActiveCycle() && s.trades < s.cycles) {
+                                    if (session.retryTimeout) clearTimeout(session.retryTimeout);
+                                    session.retryTimeout = setTimeout(() => {
+                                        session.retryTimeout = null;
+                                        if (isSameActiveCycle()) iniciarMotorBot(uid, session, balanceId, amount, runCycleId);
+                                    }, 2000);
                                 }
                                 
                                 // Si ya no hay operaciones abiertas y no hay loop, verificar si el ciclo terminó
@@ -533,26 +614,30 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                 } catch(e) {}
             }));
             
+            if (stopLoopIfStale()) return;
             // Refrescar el UI con los resultados del lote
             io.to(uid).emit('scan_telemetry', { results: session.scannedAssets });
             await new Promise(r => setTimeout(r, 500)); // Breve pausa entre lotes para que el websocket respire
         }
-        if (session.botActivo && s.trades < s.cycles) {
+        if (stopLoopIfStale()) return;
+        if (s.trades < s.cycles) {
             session.focusAssets = foundNearMissesInThisLoop.length > 0 ? [...new Set(foundNearMissesInThisLoop)] : [];
             
-            s.phase = session.focusAssets.length > 0 
+            const nextPhase = session.focusAssets.length > 0 
                 ? `⚡ Modo Cazador activado: Recargando en 2s...` 
                 : `⏳ Recargando escáner global en 6s...`;
                 
-            io.to(uid).emit('live_bot_update', { id: s.id, phase: s.phase, trades: s.trades, w: s.w, l: s.l, report: s.report });
+            emitLiveUpdate(s, nextPhase);
             session.botTimeout = setTimeout(loop, session.focusAssets.length > 0 ? 2000 : 6000);
-        } else { session.isLooping = false; }
+        } else {
+            if (session.loopCycleId === runCycleId) session.isLooping = false;
+        }
     };
     // WATCHDOG: Vigilante que resuelve operaciones zombie cada 30 segundos
     if (!session.watchdog) {
         session.watchdog = setInterval(() => {
             try {
-                if (!session.botState || !session.botActivo) return;
+                if (!session.botState || !session.botActivo || session.botState.finishedFlag) return;
                 const s = session.botState;
                 const now = Date.now();
                 const ZOMBIE_THRESHOLD = 85000; // 85 segundos = más que el fallback de 70s
@@ -561,7 +646,7 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                 // 1) Revisar activeTrades por entradas viejas no resueltas
                 if (session.activeTrades) {
                     session.activeTrades.forEach((trade, tradeId) => {
-                        if (!trade.resolved && trade.addedAt && (now - trade.addedAt) > ZOMBIE_THRESHOLD) {
+                        if (!trade.resolved && trade.cycleId === s.id && trade.addedAt && (now - trade.addedAt) > ZOMBIE_THRESHOLD) {
                             console.log(`[WATCHDOG] Zombie detectado: ${trade.name} (${tradeId}), forzando resolución.`);
                             trade.resolved = true;
                             if (trade.timeout) clearTimeout(trade.timeout);
@@ -570,9 +655,14 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                             s.l++;
                             punishAsset(trade.name, trade.dir);
                             io.to(uid).emit('live_trade_result', trade.ts);
+                            s.phase = `⚠️ Watchdog: Operación zombie de ${trade.name} resuelta`;
                             io.to(uid).emit('live_bot_update', { 
                                 id: s.id,
-                                phase: `⚠️ Watchdog: Operación zombie de ${trade.name} resuelta`, 
+                                active: true,
+                                account: s.account,
+                                amount: s.amount,
+                                cycles: s.cycles,
+                                phase: s.phase, 
                                 trades: s.trades, w: s.w, l: s.l, report: s.report 
                             });
                             s.completedTrades++;
@@ -595,9 +685,14 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                                 s.l++;
                                 s.completedTrades++;
                                 io.to(uid).emit('live_trade_result', t);
+                                s.phase = `⚠️ Watchdog: Resolviendo operación huérfana`;
                                 io.to(uid).emit('live_bot_update', { 
                                     id: s.id,
-                                    phase: `⚠️ Watchdog: Resolviendo operación huérfana`, 
+                                    active: true,
+                                    account: s.account,
+                                    amount: s.amount,
+                                    cycles: s.cycles,
+                                    phase: s.phase, 
                                     trades: s.trades, w: s.w, l: s.l, report: s.report 
                                 });
                                 zombiesFound = true;
@@ -609,16 +704,16 @@ function iniciarMotorBot(uid, session, balanceId, amount) {
                 if (zombiesFound) checkCycleCompletion(uid, session);
                 
                 // 3) Monitor de Salud del Motor Principal
+                if (!session.botState || !session.botActivo || session.botState.finishedFlag) return;
                 const allClean = s.report ? s.report.every(t => !STUCK_STATES.includes(t.result)) : true;
-                if (allClean && !session.isLooping && s.trades < s.cycles) {
+                if (allClean && (!session.isLooping || session.loopCycleId !== s.id) && s.trades < s.cycles) {
                     console.log(`[WATCHDOG] Motor atascado detectado (trades ${s.trades}/${s.cycles}). Reactivando Motor...`);
-                    // Encontrar el balanceId activo de la sesión
                     const profile = session.profile;
                     const typeId = s.account === 'real' ? 1 : 4;
                     const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
                     const balanceId = balanceSelect ? balanceSelect.id : (profile ? profile.balance_id : null);
                     if (balanceId) {
-                        iniciarMotorBot(uid, session, balanceId, s.amount);
+                        iniciarMotorBot(uid, session, balanceId, s.amount, s.id);
                     }
                 }
                 
@@ -713,13 +808,14 @@ io.on('connection', (socket) => {
             if (session.balances) {
                 socket.emit('balance_sync', { demo: Number(session.balances.demo).toFixed(2), real: Number(session.balances.real).toFixed(2) });
             }
-            if (session.botActivo && session.botState) {
+            if (session.botActivo && session.botState && !session.botState.finishedFlag) {
                 if (session.scannedAssets && session.scannedAssets.length > 0) {
                     socket.emit('scan_telemetry', { results: session.scannedAssets });
                 }
                 
                 // Emitir restauración completa de estado al reconectar
                 socket.emit('bot_restored_state', {
+                    isActive: true,
                     id: session.botState.id,
                     phase: session.botState.phase,
                     account: session.botState.account,
@@ -732,20 +828,62 @@ io.on('connection', (socket) => {
                     report: session.botState.report || []
                 });
                 
-                if (!session.isLooping) {
+                if (!session.isLooping || session.loopCycleId !== session.botState.id) {
                     const profile = session.profile;
                     const account = session.botState.account;
                     const typeId = account === 'real' ? 1 : 4;
                     const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
                     const balanceId = balanceSelect ? balanceSelect.id : profile.balance_id;
-                    iniciarMotorBot(uid, session, balanceId, session.botState.amount);
+                    iniciarMotorBot(uid, session, balanceId, session.botState.amount, session.botState.id);
                 }
+            } else {
+                socket.emit('bot_restored_state', { isActive: false });
             }
+        } else {
+            socket.emit('bot_restored_state', { isActive: false });
         }
     });
 
     socket.on('connect_iq', async (data) => {
         const { uid, email, password } = data;
+        
+        // REUTILIZAR SESIÓN EXISTENTE SI YA ESTÁ VINCULADA Y ACTIVA PARA ESTA CUENTA
+        const existingSession = userSessions.get(uid);
+        if (existingSession && existingSession.api && existingSession.profile) {
+            if (existingSession.profile.email === email) {
+                console.log(`[CONNECT_IQ] Reutilizando sesión broker activa para ${uid}`);
+                socket.emit('iq_connected', { name: existingSession.profile.name });
+                if (existingSession.balances) {
+                    socket.emit('balance_sync', { demo: Number(existingSession.balances.demo).toFixed(2), real: Number(existingSession.balances.real).toFixed(2) });
+                }
+                if (existingSession.botActivo && existingSession.botState && !existingSession.botState.finishedFlag) {
+                    if (existingSession.scannedAssets && existingSession.scannedAssets.length > 0) {
+                        socket.emit('scan_telemetry', { results: existingSession.scannedAssets });
+                    }
+                    socket.emit('bot_restored_state', {
+                        isActive: true,
+                        id: existingSession.botState.id,
+                        phase: existingSession.botState.phase,
+                        account: existingSession.botState.account,
+                        amount: existingSession.botState.amount,
+                        cycles: existingSession.botState.cycles,
+                        w: existingSession.botState.w,
+                        l: existingSession.botState.l,
+                        trades: existingSession.botState.trades,
+                        completedTrades: existingSession.botState.completedTrades || 0,
+                        report: existingSession.botState.report || []
+                    });
+                } else {
+                    socket.emit('bot_restored_state', { isActive: false });
+                }
+                return;
+            } else {
+                console.log(`[CONNECT_IQ] Cerrando sesión previa de ${uid} por cambio de cuenta`);
+                cleanupBrokerSession(existingSession);
+                userSessions.delete(uid);
+            }
+        }
+
         try {
             const api = new IQOptionApi(email, password);
             const profile = await api.connectAsync();
@@ -823,38 +961,45 @@ io.on('connection', (socket) => {
                                 }
                                 
                                 if (trade && !trade.resolved) {
+                                    const s = session.botState;
+                                    if (!s || !session.botActivo || s.finishedFlag) return;
+                                    if (trade.cycleId && trade.cycleId !== s.id) return;
+
                                     trade.resolved = true;
                                     if (trade.timeout) clearTimeout(trade.timeout);
                                     
                                     const isWin = msg.win === 'win' || msg.result === 'win';
                                     const isEqual = msg.win === 'equal' || msg.result === 'equal';
                                     
-                                    const s = session.botState;
-                                    if (s) {
-                                        if (isWin) {
-                                            s.w++;
-                                            rewardAsset(trade.name, trade.dir);
-                                        } else if (!isEqual) {
-                                            s.l++;
-                                            punishAsset(trade.name, trade.dir);
-                                        }
-                                        
-                                        trade.ts.result = isWin ? 'GANADA ✅' : isEqual ? 'EMPATE 🤝' : 'PERDIDA ❌';
-                                        trade.ts.color = isWin ? 'text-green-400 font-black' : isEqual ? 'text-yellow-400 font-black' : 'text-red-400 font-black';
-                                        
-                                        io.to(uid).emit('live_trade_result', trade.ts);
-                                        io.to(uid).emit('live_bot_update', { 
-                                            id: s.id,
-                                            phase: isWin ? `Resultado: ${trade.ts.result}` : `🧠 Bot aprendió de ${trade.name}`, 
-                                            trades: s.trades, 
-                                            w: s.w, 
-                                            l: s.l,
-                                            report: s.report
-                                        });
-                                        
-                                        s.completedTrades++;
-                                        checkCycleCompletion(uid, session);
+                                    if (isWin) {
+                                        s.w++;
+                                        rewardAsset(trade.name, trade.dir);
+                                    } else if (!isEqual) {
+                                        s.l++;
+                                        punishAsset(trade.name, trade.dir);
                                     }
+                                    
+                                    trade.ts.result = isWin ? 'GANADA ✅' : isEqual ? 'EMPATE 🤝' : 'PERDIDA ❌';
+                                    trade.ts.color = isWin ? 'text-green-400 font-black' : isEqual ? 'text-yellow-400 font-black' : 'text-red-400 font-black';
+                                    
+                                    io.to(uid).emit('live_trade_result', trade.ts);
+                                    s.phase = isWin ? `Resultado: ${trade.ts.result}` : `🧠 Bot aprendió de ${trade.name}`;
+                                    io.to(uid).emit('live_bot_update', { 
+                                        id: s.id,
+                                        active: true,
+                                        account: s.account,
+                                        amount: s.amount,
+                                        cycles: s.cycles,
+                                        phase: s.phase, 
+                                        trades: s.trades, 
+                                        w: s.w, 
+                                        l: s.l,
+                                        completedTrades: s.completedTrades || 0,
+                                        report: s.report
+                                    });
+                                    
+                                    s.completedTrades++;
+                                    checkCycleCompletion(uid, session);
                                     session.activeTrades.delete(optionId);
                                     
                                     // Sincronizar balance inmediatamente después de liquidación
@@ -897,9 +1042,11 @@ io.on('connection', (socket) => {
                     console.log(`[MAP] Activos totales descubiertos: ${knownMarkets.size}`);
                 } catch(e){}
 
-                // Monitor de balance
+                // Monitor de balance (emitir a toda la sala uid para soportar múltiples dispositivos)
                 const mainLoop = setInterval(() => {
-                    socket.emit('balance_sync', { demo: Number(session.balances.demo).toFixed(2), real: Number(session.balances.real).toFixed(2) });
+                    if (session.balances) {
+                        io.to(uid).emit('balance_sync', { demo: Number(session.balances.demo).toFixed(2), real: Number(session.balances.real).toFixed(2) });
+                    }
                 }, 10000);
                 session.mainLoop = mainLoop;
 
@@ -944,7 +1091,7 @@ io.on('connection', (socket) => {
                             
                             if (near) {
                                 const distRsi = near === 'call' ? (limits.rsiCall - rsi).toFixed(1) : (rsi - limits.rsiPut).toFixed(1);
-                                socket.emit('near_miss', {
+                                io.to(uid).emit('near_miss', {
                                     asset: name,
                                     rsi: rsi.toFixed(1),
                                     cci: cci.toFixed(1),
@@ -965,18 +1112,31 @@ io.on('connection', (socket) => {
     });
 
     socket.on('start_live_bot', (config) => {
-        const session = userSessions.get(socket.uid);
+        const uid = socket.uid;
+        const session = userSessions.get(uid);
         if (!session) return;
-        if (session.botActivo) { session.botActivo = false; if (session.botTimeout) clearTimeout(session.botTimeout); }
-        const { account, cycles, amount, restoreState } = config;
+
+        // Cancelar limpiamente cualquier ciclo previo antes de iniciar uno nuevo
+        session.botActivo = false;
+        session.isLooping = false;
+        session.loopCycleId = null;
+        if (session.botState) {
+            session.botState.finishedFlag = true;
+            session.botState.active = false;
+        }
+        clearSessionTimersAndTrades(session);
+
+        const { id: clientCycleId, account, cycles, amount, restoreState } = config;
         const profile = session.profile;
         const typeId = account === 'real' ? 1 : 4;
         const balanceSelect = (profile.balances || []).find(b => b.type === typeId);
         const balanceId = balanceSelect ? balanceSelect.id : profile.balance_id;
         
+        const newCycleId = restoreState?.id || clientCycleId || Date.now();
         session.botState = { 
-            id: restoreState?.id || Date.now(), 
+            id: newCycleId, 
             active: true, 
+            finishedFlag: false,
             phase: restoreState?.phase || 'Iniciando...', 
             trades: restoreState?.trades || 0, 
             w: restoreState?.w || 0, 
@@ -989,7 +1149,8 @@ io.on('connection', (socket) => {
         };
         session.botActivo = true; 
         session.scannedAssets = []; 
-        session.isLooping = false;
+        session.focusAssets = [];
+        session.hunterLoops = 0;
         
         // Si hay operaciones activas en curso en el reporte, reconstruir activeTrades
         session.activeTrades = new Map();
@@ -999,6 +1160,7 @@ io.on('connection', (socket) => {
                 if (STUCK_STATES.includes(t.result)) {
                     const tempOptionId = `temp-${t.id || Date.now()}`;
                     session.activeTrades.set(tempOptionId, {
+                        cycleId: newCycleId,
                         ts: t,
                         dir: t.side ? t.side.toLowerCase() : 'call',
                         name: t.asset,
@@ -1010,8 +1172,23 @@ io.on('connection', (socket) => {
                 }
             });
         }
+
+        // Sincronizar de inmediato todos los clientes/dispositivos conectados al mismo usuario
+        io.to(uid).emit('bot_restored_state', {
+            isActive: true,
+            id: session.botState.id,
+            phase: session.botState.phase,
+            account: session.botState.account,
+            amount: session.botState.amount,
+            cycles: session.botState.cycles,
+            w: session.botState.w,
+            l: session.botState.l,
+            trades: session.botState.trades,
+            completedTrades: session.botState.completedTrades || 0,
+            report: session.botState.report || []
+        });
         
-        iniciarMotorBot(socket.uid, session, balanceId, Number(amount));
+        iniciarMotorBot(uid, session, balanceId, Number(amount), newCycleId);
     });
 
     socket.on('stop_live_bot', () => {
@@ -1020,21 +1197,28 @@ io.on('connection', (socket) => {
         if (!session) return;
         session.botActivo = false;
         session.isLooping = false;
-        if (session.botTimeout) clearTimeout(session.botTimeout);
-        // Apagar watchdog al detener manualmente
-        if (session.watchdog) { clearInterval(session.watchdog); session.watchdog = null; }
+        session.loopCycleId = null;
+        clearSessionTimersAndTrades(session);
         const s = session.botState;
         if (s) {
+            s.finishedFlag = true;
             s.phase = '🛑 Ciclo detenido manualmente por el usuario.';
             s.active = false;
             io.to(uid).emit('live_bot_finished', { 
+                id: s.id,
                 phase: s.phase, 
                 trades: s.trades, 
                 w: s.w, 
                 l: s.l, 
+                account: s.account,
+                amount: s.amount,
+                cycles: s.cycles,
                 report: s.report,
                 manuallyStopped: true
             });
+            session.botState = null;
+        } else {
+            io.to(uid).emit('bot_restored_state', { isActive: false });
         }
         console.log(`[BOT] Ciclo detenido manualmente por usuario ${uid}`);
     });
